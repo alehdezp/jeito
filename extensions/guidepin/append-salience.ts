@@ -30,8 +30,8 @@ export const DUPLICATE_SPIN_REMINDER =
 
 export const STRATEGIC_IGNITION_REMINDER = [
   "[Zoom-Out Check] Goal is sacred; the initial sketch is Hypothesis #0, not a ceiling.",
-  "Don't default to safe textbook consensus or passive pros/cons tables — preserve what works, challenge real flaws from concrete mechanics, and test a genuinely simpler, stronger path before committing.",
-  "Lead with your clearest recommendation and why; put quality and maintainability first.",
+  "Don't rush to a closed textbook blueprint or passive pros/cons table — probe checkable facts first, reason openly through why, how, and why-not-the-other across genuinely viable paths, and surface weak points in your own leaning.",
+  "Hold commitment open where genuine trade-offs remain; commit crisply once evidence or scope settles the fork.",
 ].join("\n");
 
 export const ALIGNMENT_CHECK_REMINDER = [
@@ -131,11 +131,16 @@ export function isStrategicIgnitionEnabled(env: NodeJS.ProcessEnv = process.env)
  * prompts and mid-session direction/sketch pushback, while staying 100% silent on narrow
  * mechanical, typo, 1-line surgical fixes, and explicit scope-closing rulings.
  */
+const OPEN_EXPLORATION_NO_RUSH_RE =
+  /\b(?:never\s+looking\s+for\s+a\s+solution|without\s+committing\s+too\s+early|do\s+not\s+rush\s+to\s+a\s+solution|hold\s+commitment\s+open|not\s+to\s+find\s+['"]?the\s+best\s+solution['"]?\s+prematurely)\b/i;
+
 export function detectStrategicIgnition(prompt: string): StrategicIgnitionMatch | undefined {
   const text = String(prompt ?? "").trim();
   if (text.length < 24 || text.includes(STRATEGIC_IGNITION_MARKER)) return undefined;
   // Respect explicit scope-closing / anti-over-architecting rulings (never hijack Turn-2 bounded scope choices).
   if (SCOPE_CLOSING_NEGATION_RE.test(text)) return undefined;
+  // Respect explicit open-exploration / anti-early-solution prompts from the user.
+  if (OPEN_EXPLORATION_NO_RUSH_RE.test(text)) return undefined;
   // Suppress on pure read-only explanation prompts (never hijack comprehension questions).
   if (EXPLICIT_READONLY_GUARD_RE.test(text)) return undefined;
   if (PURE_READONLY_EXPLANATION_RE.test(text) && !ACTIVE_PROPOSAL_OR_BUILD_RE.test(text)) return undefined;

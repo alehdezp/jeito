@@ -92,6 +92,9 @@ function formatFileList(files: readonly string[], max = 3): string {
  */
 export function formatBlindGuessPayoffLine(loop: BlindGuessLoopSignal): string {
   const relImport = loop.file.startsWith(".") || loop.file.startsWith("/") ? loop.file : `./${loop.file}`;
+  if (!/\.(?:[cm]?[jt]sx?)$/i.test(loop.file)) {
+    return `Isolate the failing assumption first: inspect \`git diff HEAD -- ${loop.file}\` or run a minimal 5-line repro against ${JSON.stringify(loop.failingTestCmd)} before patching again.`;
+  }
   return `Next in codemode: await trace({ run: ${JSON.stringify(loop.failingTestCmd)} }) or import(${JSON.stringify(`${relImport}?rev=HEAD`)}).`;
 }
 
@@ -203,6 +206,13 @@ function buildStructuredParseCandidate(
   if (snap.lastToolName !== "bash" && snap.lastToolName !== "codemode") return null;
 
   const target = parsed.targetPath || `structured.${parsed.format}`;
+  // Never misfire on nested multi-block chat session transcripts or evolution JSONL ledgers.
+  if (
+    /\.jsonl$/i.test(target) &&
+    /(?:\/sessions\/|transcript|judge-session|feedback-ledger|SPECIMENS|LINEAGE|__stock|__jeito|__e2a|__18c|__223|__d9)/i.test(target)
+  ) {
+    return null;
+  }
   const quotedTarget = JSON.stringify(target);
   let text: string;
   if (parsed.format === "html") {

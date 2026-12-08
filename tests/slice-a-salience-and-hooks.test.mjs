@@ -222,7 +222,7 @@ test("Slice A2: workspace-matched codemode-textbook delivers native Rust/Go/Pyth
   const pyTb = buildCodemodeTextbook("cards", { cwd: pyDir, egoActive: true, deltaActive: false });
   assert.match(pyTb, /Python Workspace/);
   assert.match(pyTb, /interpreter: "python3"/);
-  assert.match(pyTb, /charset_normalizer/);
+  assert.match(pyTb, /urllib\.parse/);
   assert.match(pyTb, /tests\/test_app\.py/);
   assert.equal(pyTb.includes("ego.fillReact"), false);
   assert.equal(pyTb.includes("ws.gmail"), false);
