@@ -50,7 +50,7 @@ type ResolvedMode = { mode: ResultMode | "map" | "crawl"; llmAnswer: boolean; no
 
 const SINGLE_TOP_N = 5; // schema v2 hierarchy: single fetch 5 / multi 3 / crawl 2
 const MULTI_TOP_N = 3;
-const SELECTIVE_MIN_TOKENS = 1_200; // substantial multi-section <5K pages prune off-topic sections on focused fetch
+const SELECTIVE_MIN_TOKENS = 2_200; // keep compact <2.2K-token forum/issue pages whole with focus markers instead of pruning replies
 const SELECTIVE_MIN_SECTIONS = 4;
 const DOCS_SEARCH_LARGE_DOC_TOKENS = 3_000;
 const DOCS_SEARCH_HANDOFF_TIP = 'Tip: search cached pages by meaning with docs_search({ query: "...", scope: ".cache/web" }) or exact lines with read/grep.';

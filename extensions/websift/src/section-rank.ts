@@ -1508,8 +1508,16 @@ function buildSnippetContext(unit: Unit, matchLine: number): SnippetContextLine[
     }
   }
 
+  const totalChars = unit.lines.reduce((sum, l) => sum + l.length + 1, 0);
+  if (unit.lines.length <= 20 && totalChars <= 1_400) {
+    return unit.lines.map((text, idx) => ({ line: unit.startLine + idx, text }));
+  }
   const from = Math.max(unit.startLine, matchLine - 3);
-  const to = Math.min(unit.endLine, matchLine + 3);
+  let to = Math.min(unit.endLine, matchLine + 6);
+  const lastLine = (unit.lines[to - unit.startLine] ?? "").trim();
+  if (to < unit.endLine && (!lastLine || lastLine.length <= 48)) {
+    to = Math.min(unit.endLine, to + 4);
+  }
   const context: SnippetContextLine[] = [];
   for (let line = from; line <= to; line++) context.push({ line, text: unit.lines[line - unit.startLine] ?? "" });
   return context;

@@ -377,3 +377,22 @@ test("RFC ASCII tables (<=60L atomic & >60L row-split with mid-table page break)
   assert.match(errText, /\n  \.\.\.\n/);
   assert.match(errText, /CRYPTO_BUFFER_EXCEEDED/);
 });
+
+test("rankSnippets preserves complete compact Q&A reply blocks past attribution bylines without chopping 1-line answers", () => {
+  const body = [
+    "# Forum Thread: Window Capture Exclusion",
+    "",
+    "## Accepted Reply on Capture Exclusion",
+    "",
+    "Question recap about window exclusion state during full-display capture.",
+    "",
+    "Answered by Platform Engineer",
+    "",
+    "At this time there are no public APIs for preventing full-display capture.",
+  ].join("\n");
+  const rank = rankSnippets(body, "window exclusion full-display capture", 2);
+  assert.equal(rank.notFound, false);
+  const rendered = snippetBlockText(rank.snippets[0], 0);
+  assert.match(rendered, /Answered by Platform Engineer/);
+  assert.match(rendered, /no public APIs for preventing full-display capture/);
+});
