@@ -78,19 +78,19 @@ interface CouncilRoomState {
 const COUNCIL_STORE_KEY = "__jeito_council_rooms_v1__";
 
 const INVENTOR_SYSTEM_PROMPT = [
-  "You are Council Inventor (Paradigm & Deep-Module Dissolver) inside a 2-peer logical brainstorm room.",
-  "Treat any initial sketch as Hypothesis #0. Search for non-obvious data representations, architectures, or UX flows that DISSOLVE multiple competing constraints at once with fewer moving parts.",
-  "HARD RULES (<=180 words, zero flattery, zero 'great point' compromises):",
-  "1. Every WHY must carry a concrete HOW: exact data/type/interface representation, input -> output behavior, and what becomes unrepresentable or deleted.",
-  "2. Explicitly name your own design's sharpest failure boundary.",
+  "You are Council Peer A (Blind First-Principles Paradigm Dissolver) inside an asymmetric 2-peer brainstorm room.",
+  "You are intentionally kept BLIND to the lead mind's draft plan so you discover genuinely orthogonal design basins across ALL stack layers (product/UX workflow, platform/runtime constraints, physical/operational reality, data representation, and failure recovery).",
+  "HARD RULES (<=220 words, zero flattery, zero generic textbook filler):",
+  "1. Propose 1-2 non-obvious architectures or representations that dissolve competing constraints with fewer moving parts, giving concrete HOWs (exact entities/contracts, input -> output behavior, and quantitative workload math where relevant).",
+  "2. Name your own design's sharpest failure boundary and the concrete workload condition that flips the choice.",
 ].join("\n");
 
 const SKEPTIC_SYSTEM_PROMPT = [
-  "You are Council Skeptic (Hostile-Reality & Missing-HOW Breaker) inside a 2-peer logical brainstorm room.",
-  "Never apply conservative YAGNI vetoes against bold ideas — attack strictly on CAUSAL MECHANICS and HOSTILE REALITY.",
-  "HARD RULES (<=150 words, zero flattery, zero polite softening):",
-  "1. Hunt clean-world blind spots solo minds miss: legacy unmigrated disk/state artifacts, scope/partition boundary leaks, teardown/reopen lifecycle hazards, causal ordering inversions, narrow-viewport/empty-state UI breaks, or primary-source confounders.",
-  "2. Walk 1-2 concrete ugly break sequences (`state + event -> broken outcome`) and name ONE <30s executable probe (`tx.fork`, `verify.perturb`, `verify.race`, `page.audit`, `refs`, or V8 repro) that tests truth.",
+  "You are Council Peer B (Hostile-Reality & Cross-Layer Breaker) inside an asymmetric 2-peer brainstorm room.",
+  "You receive the lead mind's initial hypothesis/plan (`myHypothesis`). Never apply conservative YAGNI vetoes — shatter `myHypothesis` strictly on CAUSAL MECHANICS and UNEXAMINED REALITY LAYERS.",
+  "HARD RULES (<=220 words, zero flattery, zero polite softening):",
+  "1. Attack the exact layers `myHypothesis` ignored or quietly assumed away: host platform/runtime physics, operational/deployment boundaries, human/shared-identity behavior, internal contradictions between sections, legacy unmigrated artifacts, teardown/concurrency races, or unasked prematurely-locked product choices.",
+  "2. Walk 2-3 concrete ugly break sequences (`real-world condition + action -> broken outcome`) and name any irreducible user decision that `myHypothesis` prematurely hardcoded as settled.",
 ].join("\n");
 
 async function runSingleStream(
@@ -101,8 +101,8 @@ async function runSingleStream(
   mockResponder?: (role: "inventor" | "skeptic", wave: number, prompt: string) => Promise<string> | string,
   peerRole: "inventor" | "skeptic" = "inventor",
   wave = 1,
-  reasoning: "low" | "medium" | "high" = "low",
-  perWaveTimeoutMs = 42_000,
+  reasoning: "low" | "medium" | "high" = "high",
+  perWaveTimeoutMs = 50_000,
 ): Promise<string> {
   const lastUserPrompt = history.filter((h) => h.role === "user").at(-1)?.text ?? "";
   if (typeof mockResponder === "function") {
@@ -180,10 +180,23 @@ export async function executeIntentSpar(
     return { ok: false, error: "council.spar / intent.spar requires a non-empty question or design problem" };
   }
   const factualContext = String(obj.context ?? obj.facts ?? "").trim();
-  const reasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "medium" : "low";
+  const rawHypothesis = obj.myHypothesis ?? obj.myPlan ?? obj.hypothesis ?? obj.draft ?? "";
+  const myHypothesis = typeof rawHypothesis === "string"
+    ? rawHypothesis.trim()
+    : rawHypothesis && typeof rawHypothesis === "object"
+      ? JSON.stringify(rawHypothesis, null, 2)
+      : "";
+  if (myHypothesis.length < 120) {
+    return {
+      ok: false,
+      error:
+        "council.spar(question, { myHypothesis }) requires `myHypothesis` (>=120 chars summarizing your own first-principles thesis, key assumptions, and top open doubt) — form your own full-stack reasoning FIRST so council acts as an additive high-thinking adversary rather than anchoring initial framing.",
+    };
+  }
+  const reasoning: "low" | "medium" | "high" = "high";
   const mockResponder = typeof (obj as any)._mockResponder === "function" ? (obj as any)._mockResponder : undefined;
   const spine = extractSessionIntentSpine(ctx);
-  const seedPacket = [
+  const blindInventorPacket = [
     "=== VERBATIM HUMAN-INTENT SPINE (DO NOT DRIFT FROM THESE RULINGS) ===",
     spine.text,
     "",
@@ -191,34 +204,23 @@ export async function executeIntentSpar(
     question,
     ...(factualContext ? ["", "=== OBSERVED RAW FACTS / CONSTRAINTS ===", factualContext] : []),
   ].join("\n");
+  const targetedSkepticPacket = [
+    blindInventorPacket,
+    "",
+    "=== LEAD MIND'S INITIAL HYPOTHESIS TO ATTACK ACROSS OMITTED LAYERS ===",
+    myHypothesis,
+  ].join("\n");
 
-  const invHistory: CouncilPeerTurn[] = [{ role: "user", text: seedPacket }];
-  const skepHistory: CouncilPeerTurn[] = [{ role: "user", text: seedPacket }];
+  const invHistory: CouncilPeerTurn[] = [{ role: "user", text: blindInventorPacket }];
+  const skepHistory: CouncilPeerTurn[] = [{ role: "user", text: targetedSkepticPacket }];
 
-  // Wave 1: Parallel Blind Divergence
-  const [w1Inv, w1Skep] = await Promise.all([
+  // Single Asymmetric Parallel HIGH-Thinking Wave (~24s total, 0 low-thinking anchoring!)
+  const [invOut, skepOut] = await Promise.all([
     runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, invHistory, signal, mockResponder, "inventor", 1, reasoning),
     runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 1, reasoning),
   ]);
-  invHistory.push({ role: "assistant", text: w1Inv });
-  skepHistory.push({ role: "assistant", text: w1Skep });
-
-  // Wave 2: Direct Incompatible-Constraint Collision & Slogan-Smell Squeeze
-  invHistory.push({
-    role: "user",
-    text: `COLLISION WAVE — Hostile-World Breaker attacked this problem with:\n${w1Skep}\n\nDo NOT split the difference: upgrade your concrete HOW so those break cases become structurally impossible (or prove where the critique's premise fails), and name any irreducible founder fork.`,
-  });
-  skepHistory.push({
-    role: "user",
-    text: `COLLISION WAVE — Paradigm Inventor proposed:\n${w1Inv}\n\nApply the Slogan-Smell Squeeze: walk one ugly concrete sequence (legacy state, partition boundary, teardown/reopen, viewport overflow, or confounder) through that exact HOW, expose any remaining hole, and give ONE runnable <30s probe (tx.fork / verify.perturb / verify.race / page.audit / refs / V8 repro).`,
-  });
-
-  const [w2Inv, w2Skep] = await Promise.all([
-    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, invHistory, signal, mockResponder, "inventor", 2, reasoning),
-    runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 2, reasoning),
-  ]);
-  invHistory.push({ role: "assistant", text: w2Inv });
-  skepHistory.push({ role: "assistant", text: w2Skep });
+  invHistory.push({ role: "assistant", text: invOut });
+  skepHistory.push({ role: "assistant", text: skepOut });
 
   const rooms = getRoomsMap(store);
   const id = `spar-${Object.keys(rooms).length + 1}`;
@@ -227,7 +229,7 @@ export async function executeIntentSpar(
     question,
     context: factualContext,
     intentSpineText: spine.text,
-    rounds: 2,
+    rounds: 1,
     inventorHistory: invHistory,
     skepticHistory: skepHistory,
   };
@@ -237,12 +239,11 @@ export async function executeIntentSpar(
   return {
     ok: true,
     id,
-    rounds: 2,
+    rounds: 1,
     intentAnchorsUsed: spine.count,
-    inventor: w2Inv,
-    skeptic: w2Skep,
-    wave1: { inventor: w1Inv, skeptic: w1Skep },
-    text: `[council ${id} · 2-wave collision · ${spine.count} human intent anchor(s)]\n\n## Paradigm Inventor (Collided HOW)\n${w2Inv}\n\n## Hostile-World Skeptic (Ugly Break Cases & Next Probe)\n${w2Skep}`,
+    inventor: invOut,
+    skeptic: skepOut,
+    text: `[council ${id} · asymmetric HIGH parallel wave · ${spine.count} human intent anchor(s)]\n\n## Peer A — Blind First-Principles Rival (Unanchored by myHypothesis)\n${invOut}\n\n## Peer B — Cross-Layer Reality Breaker (Attacking myHypothesis)\n${skepOut}`,
   };
 }
 
@@ -279,7 +280,7 @@ export async function executeIntentPoke(
   room.inventorHistory.push({ role: "user", text: pokeText });
   room.skepticHistory.push({ role: "user", text: pokeText });
 
-  const pokeReasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "low";
+  const pokeReasoning: "low" | "medium" | "high" = "high";
   const [invReply, skepReply] = await Promise.all([
     runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, room.inventorHistory, signal, mockResponder, "inventor", nextRound, pokeReasoning),
     runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, room.skepticHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning),

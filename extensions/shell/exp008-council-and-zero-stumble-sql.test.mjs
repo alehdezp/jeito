@@ -53,7 +53,7 @@ test("2. extractSessionIntentSpine preserves chronological human prompts while f
   assert.equal(spine.text.includes("m00001"), false);
 });
 
-test("3. council.spar / intent.spar runs 2-wave divergence + collision anchored to Intent Spine and supports persistent council.poke", async () => {
+test("3. council.spar enforces Think-First myHypothesis (>=120ch), routes myHypothesis asymmetrically (Peer A blind, Peer B targeted), and supports council.poke", async () => {
   const backing = new Map();
   const store = {
     get: (k) => (backing.has(k) ? JSON.parse(backing.get(k)) : undefined),
@@ -75,9 +75,16 @@ test("3. council.spar / intent.spar runs 2-wave divergence + collision anchored 
     return `${role}-w${wave}: concrete HOW verified`;
   };
 
+  // Stub / premature offloading (<120ch myHypothesis) is rejected cleanly
+  const stubRes = await executeIntentSpar({ question: "Design sync", myHypothesis: "short stub" }, mockCtx, store);
+  assert.equal(stubRes.ok, false);
+  assert.match(String(stubRes.error), /myHypothesis/);
+
   const sparRes = await executeIntentSpar(
     {
       question: "How should we design offline approval idempotency?",
+      myHypothesis:
+        "Thesis: composite (scopeId, requestId) unique key on existing table with append-only revision check; Assumptions: single writer per node; Top doubt: pre-existing unmigrated rows with duplicate keys.",
       context: "workspaces table has multiple workspace_id rows",
       _mockResponder: mockResponder,
     },
@@ -87,11 +94,14 @@ test("3. council.spar / intent.spar runs 2-wave divergence + collision anchored 
 
   assert.equal(sparRes.ok, true);
   assert.equal(sparRes.id, "spar-1");
-  assert.equal(sparRes.rounds, 2);
+  assert.equal(sparRes.rounds, 1);
   assert.equal(sparRes.intentAnchorsUsed, 1);
-  assert.equal(seenPrompts.length, 4);
+  assert.equal(seenPrompts.length, 2);
   assert.ok(seenPrompts[0].prompt.includes("Zero new SQLite tables; multi-workspace safe."));
-  assert.ok(seenPrompts.some((p) => p.wave === 2 && p.prompt.includes("COLLISION WAVE")));
+  const invPrompt = seenPrompts.find((p) => p.role === "inventor").prompt;
+  const skepPrompt = seenPrompts.find((p) => p.role === "skeptic").prompt;
+  assert.equal(invPrompt.includes("LEAD MIND'S INITIAL HYPOTHESIS"), false, "Peer A must remain blind/unanchored to myHypothesis");
+  assert.equal(skepPrompt.includes("LEAD MIND'S INITIAL HYPOTHESIS"), true, "Peer B must receive myHypothesis to attack omitted layers");
 
   const pokeRes = await executeIntentPoke(
     {
@@ -103,7 +113,7 @@ test("3. council.spar / intent.spar runs 2-wave divergence + collision anchored 
   );
   assert.equal(pokeRes.ok, true);
   assert.equal(pokeRes.id, "spar-1");
-  assert.equal(pokeRes.rounds, 3);
-  assert.match(String(pokeRes.inventor), /inventor-w3/);
-  assert.match(String(pokeRes.skeptic), /skeptic-w3/);
+  assert.equal(pokeRes.rounds, 2);
+  assert.match(String(pokeRes.inventor), /inventor-w2/);
+  assert.match(String(pokeRes.skeptic), /skeptic-w2/);
 });
