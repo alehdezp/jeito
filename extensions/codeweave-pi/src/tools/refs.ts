@@ -923,6 +923,8 @@ async function scanUnionLiteralFootprint(params: {
 interface TextMentionsOutsideAstResult {
   count: number;
   samples: Array<{ path: string; line: number; preview: string }>;
+  totalMemberCallSites: number;
+  memberCallSites: Array<{ path: string; line: number; preview: string }>;
 }
 
 async function countTextMentionsOutsideAst(params: {
@@ -986,10 +988,16 @@ async function countTextMentionsOutsideAst(params: {
     else if (typeof err?.stdout === "string") stdout = err.stdout;
     else return undefined;
   }
-  if (!stdout) return { count: 0, samples: [] };
+  if (!stdout) return { count: 0, samples: [], totalMemberCallSites: 0, memberCallSites: [] };
 
   let count = 0;
   const samples: Array<{ path: string; line: number; preview: string }> = [];
+  let totalMemberCallSites = 0;
+  const memberCallSites: Array<{ path: string; line: number; preview: string }> = [];
+  const escapedSym = symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const memberDispatchRe = new RegExp(`(?:\\.|\\?\\.|->|::)\\s*${escapedSym}\\s*\\(`);
+  const codeExtRe = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|rb|php|cs|swift|c|cc|cpp|h|hpp)$/i;
+  const lineCommentRe = /^\s*(?:\/\/|\/\*|\*|#|--)/;
   for (const rawLine of stdout.split(/\r?\n/)) {
     if (!rawLine) continue;
     const m = /^(.+?):(\d+):(.*)$/.exec(rawLine);
@@ -1004,13 +1012,24 @@ async function countTextMentionsOutsideAst(params: {
     if (knownLinesByCanon.get(canonFile)?.has(lineNum)) continue;
     if (knownCallerFiles.has(canonFile) && /^(?:import|export)\b/.test(lineText)) continue;
     count++;
+    const rel = relative(cwd, canonFile).replace(/\\/g, "/");
+    const display = rel && !rel.startsWith("..") ? rel : relative(projectRoot, canonFile).replace(/\\/g, "/");
+    if (
+      codeExtRe.test(display) &&
+      !isTestLikePath(display) &&
+      !lineCommentRe.test(lineText) &&
+      memberDispatchRe.test(lineText)
+    ) {
+      totalMemberCallSites++;
+      if (memberCallSites.length < 6) {
+        memberCallSites.push({ path: display, line: lineNum, preview: lineText.slice(0, 100) });
+      }
+    }
     if (samples.length < 5) {
-      const rel = relative(cwd, canonFile).replace(/\\/g, "/");
-      const display = rel && !rel.startsWith("..") ? rel : relative(projectRoot, canonFile).replace(/\\/g, "/");
       samples.push({ path: display, line: lineNum, preview: lineText.slice(0, 100) });
     }
   }
-  return { count, samples };
+  return { count, samples, totalMemberCallSites, memberCallSites };
 }
 
 async function searchCodeDefsWithRg(params: {
@@ -2751,7 +2770,7 @@ export function registerRefsTool(
         }
         if (extraTasks.length > 0) await Promise.all(extraTasks);
       }
-      if (callersRes && callersRes.ok && callersRes.items.length === 0 && !isVaultDocTarget && !targetIsDir) {
+      if (callersRes && callersRes.ok && (hasSymbolTarget || callersRes.items.length === 0) && !isVaultDocTarget && !targetIsDir) {
         const rawFilePart = target.split("::")[0]?.replace(/:[A-Za-z_$][A-Za-z0-9_$.]*$/, "").trim() ?? "";
         let targetCanon: string | undefined;
         for (const candidate of [rawFilePart, callersRes.path ?? ""]) {
@@ -2772,18 +2791,20 @@ export function registerRefsTool(
               callersRes = { ...callersRes, sameFileCallers };
             }
           }
-          negativeProof = await verifyZeroCallersWithCanary({
-            target,
-            canonicalPath: targetCanon,
-            projectRoot: proofRoot,
-            displayBase: cwd,
-            symbol: callersRes.symbol,
-            capped: callersRes.capped,
-            complete: callersRes.complete,
-            completeness: callersRes.completeness,
-            signal,
-          });
-          callersRes.negativeProof = negativeProof as unknown as Record<string, unknown>;
+          if (callersRes.items.length === 0) {
+            negativeProof = await verifyZeroCallersWithCanary({
+              target,
+              canonicalPath: targetCanon,
+              projectRoot: proofRoot,
+              displayBase: cwd,
+              symbol: callersRes.symbol,
+              capped: callersRes.capped,
+              complete: callersRes.complete,
+              completeness: callersRes.completeness,
+              signal,
+            });
+            callersRes.negativeProof = negativeProof as unknown as Record<string, unknown>;
+          }
         }
       }
       const headerFlags = [
@@ -2886,6 +2907,15 @@ export function registerRefsTool(
                 : "";
               sections.push(`  Text/comment mentions outside AST: ${textMentionsOutsideAst.count} (${sampleStr}${moreStr})`);
             }
+            if (textMentionsOutsideAst.memberCallSites.length > 0) {
+              const mMore = textMentionsOutsideAst.totalMemberCallSites > textMentionsOutsideAst.memberCallSites.length
+                ? ` (+${textMentionsOutsideAst.totalMemberCallSites - textMentionsOutsideAst.memberCallSites.length} more)`
+                : "";
+              sections.push(`  Member / delegated prod call sites (${textMentionsOutsideAst.totalMemberCallSites})${mMore}:`);
+              for (const mc of textMentionsOutsideAst.memberCallSites) {
+                sections.push(`    - ${mc.path}:${mc.line} — ${mc.preview}`);
+              }
+            }
           }
         } else {
           const includeTestsParam = typeof rawParams?.includeTests === "boolean" ? rawParams.includeTests : undefined;
@@ -2894,11 +2924,24 @@ export function registerRefsTool(
           const testItems = includeTestsParam === false ? [] : callersRes.items.filter(c => isTestLikePath(c.path));
           const orderedItems = [...prodItems, ...scriptItems, ...testItems];
           callersRes = { ...callersRes, items: orderedItems };
+          const memberProdCount = textMentionsOutsideAst?.totalMemberCallSites ?? 0;
+          const hasUnindexedSameOrMemberProd = prodItems.length === 0 && (sameFileCallers.length > 0 || memberProdCount > 0);
+          const sameFileTag = prodItems.length > 0 && sameFileCallers.length > 0 ? ` + ${sameFileCallers.length} same-file` : "";
           const exhaustiveBadge = callersRes.complete && !callersRes.capped && orderedItems.length >= callersRes.total
-            ? ` [EXHAUSTIVE · ${prodItems.length}/${prodItems.length} prod callers]`
+            ? hasUnindexedSameOrMemberProd
+              ? ` [0 direct-import prod callers · ${sameFileCallers.length} same-file + ${memberProdCount} member/delegated site(s) below]`
+              : ` [EXHAUSTIVE · ${prodItems.length}/${prodItems.length} prod callers${sameFileTag}]`
             : ` [TRUNCATED · showing ${orderedItems.length}/${callersRes.total}]`;
           const scriptTag = scriptItems.length > 0 ? `, ${scriptItems.length} script/bench` : "";
           sections.push(`Callers (${orderedItems.length}/${callersRes.total} · ${prodItems.length} prod${scriptTag}, ${testItems.length} test${scanMeta}):${exhaustiveBadge}`);
+          if (sameFileCallers.length > 0) {
+            const lineSummary = sameFileCallers.slice(0, 8).map(c => `L${c.line}`).join(", ");
+            const more = sameFileCallers.length > 8 ? ` (+${sameFileCallers.length - 8} more)` : "";
+            sections.push(`  Same-file callers (${sameFileCallers.length}): ${lineSummary}${more}`);
+            for (const c of sameFileCallers.slice(0, prodItems.length === 0 ? 5 : 4)) {
+              sections.push(`    - ${callersRes.path ?? parsedTarget.filePart}:${c.line} — ${c.preview}`);
+            }
+          }
           if (textMentionsOutsideAst !== undefined) {
             if (textMentionsOutsideAst.count === 0) {
               sections.push("  Text/comment mentions outside AST: 0");
@@ -2908,6 +2951,15 @@ export function registerRefsTool(
                 ? `, +${textMentionsOutsideAst.count - textMentionsOutsideAst.samples.length} more`
                 : "";
               sections.push(`  Text/comment mentions outside AST: ${textMentionsOutsideAst.count} (${sampleStr}${moreStr})`);
+            }
+            if (prodItems.length === 0 && textMentionsOutsideAst.memberCallSites.length > 0) {
+              const mMore = textMentionsOutsideAst.totalMemberCallSites > textMentionsOutsideAst.memberCallSites.length
+                ? ` (+${textMentionsOutsideAst.totalMemberCallSites - textMentionsOutsideAst.memberCallSites.length} more)`
+                : "";
+              sections.push(`  Member / delegated prod call sites (${textMentionsOutsideAst.totalMemberCallSites})${mMore}:`);
+              for (const mc of textMentionsOutsideAst.memberCallSites) {
+                sections.push(`    - ${mc.path}:${mc.line} — ${mc.preview}`);
+              }
             }
           }
           // Zero-Nerf Rule: ONLY print crisp 3-5 line Shape Summary when >= 5 callers/sites exist

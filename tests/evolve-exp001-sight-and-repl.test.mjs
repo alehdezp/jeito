@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dirname, resolve } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { buildStateMap } from "../extensions/codeweave-pi/src/core/state-map.ts";
 import { registerReadTool } from "../extensions/codeweave-pi/src/tools/read.ts";
+import { registerRefsTool } from "../extensions/codeweave-pi/src/tools/refs.ts";
 import { buildShadowedGlobalHint } from "../extensions/shell/codemode-adapter.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -73,4 +77,53 @@ test("3. buildShadowedGlobalHint detects persistent V8 heap shadowing without fa
   assert.ok(hint);
   assert.match(hint, /shadowed jeito's global 'all'/);
   assert.match(hint, /Promise\.all/);
+});
+
+test("4. EXP-003: refs surfaces same-file (>256KB monolith) & member-dispatch callers instead of false [EXHAUSTIVE · 0/0 prod callers], and state-map auto-resolves bare SQL tables", async () => {
+  const root = mkdtempSync(join(tmpdir(), "exp003-refs-"));
+  try {
+    mkdirSync(join(root, "src"), { recursive: true });
+    mkdirSync(join(root, "test"), { recursive: true });
+    writeFileSync(join(root, "package.json"), JSON.stringify({ name: "exp003-fixture", type: "module" }));
+    const pad = "// " + "x".repeat(120) + "\n";
+    const monolith = [
+      "export function createStore(db) {",
+      "  db.exec(`CREATE TABLE IF NOT EXISTS llm_cache (hash TEXT PRIMARY KEY, val TEXT)`);",
+      "  return { rerankDocs: (q, docs) => rerankDocs(q, docs) };",
+      "}",
+      "export function writeCache(db, h, v) {",
+      "  db.prepare(`INSERT INTO llm_cache (hash, val) VALUES (?, ?)`).run(h, v);",
+      "}",
+      pad.repeat(2200), // >270 KB monolith
+      "export async function rerankDocs(query, docs) {",
+      "  return docs;",
+      "}",
+      "export async function hybridSearch(store, q, docs) {",
+      "  return await store.rerankDocs(q, docs);",
+      "}",
+    ].join("\n");
+    writeFileSync(join(root, "src/store.ts"), monolith);
+    writeFileSync(
+      join(root, "src/server.ts"),
+      "export async function handle(storeFromDi, q) { return storeFromDi.rerankDocs(q, []); }\n",
+    );
+    writeFileSync(
+      join(root, "test/store.test.ts"),
+      "import { rerankDocs } from '../src/store.ts';\nrerankDocs('q', []);\n",
+    );
+
+    let refsDef;
+    registerRefsTool({ registerTool(d) { refsDef = d; } });
+    const r = await refsDef.execute("c1", { target: "src/store.ts::rerankDocs", cwd: root }, undefined, undefined, { cwd: root });
+    const text = r.content[0].text;
+    assert.equal(text.includes("[EXHAUSTIVE · 0/0 prod callers]"), false, "must never stamp false 0/0 exhaustive when same-file/member callers exist");
+    assert.match(text, /Same-file callers/);
+    assert.match(text, /Member \/ delegated prod call sites/);
+
+    const st = await buildStateMap("llm_cache", { cwd: root });
+    assert.match(st.text, /\[STATE MAP: llm_cache\] writers=2 \(1 files\)/);
+    assert.match(st.text, /native contract graph/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

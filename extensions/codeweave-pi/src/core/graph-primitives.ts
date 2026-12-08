@@ -104,7 +104,7 @@ export async function findSameFileSymbolCallers(
   if (!leafSym || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(leafSym)) return [];
   let raw = "";
   try {
-    if (!existsSync(canonicalPath) || statSync(canonicalPath).size > 256 * 1024) return [];
+    if (!existsSync(canonicalPath) || statSync(canonicalPath).size > 2 * 1024 * 1024) return [];
     raw = normalizeToLF(stripBom(readFileSync(canonicalPath, "utf8")).text);
   } catch {
     return [];

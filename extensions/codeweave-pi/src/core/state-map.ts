@@ -434,6 +434,7 @@ const EXPLICIT_CONTRACT_TARGET_RE = /^(?:(?:qp|storage|ctx|env|http|sql|sym):.+|
 const BARE_HTTP_ROUTE_CONTRACT_RE = /^\/[A-Za-z0-9._:@{}<>\[\]$*-]+(?:\/[A-Za-z0-9._:@{}<>\[\]$*-]+)+$/;
 const ENV_CONST_CONTRACT_RE = /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/;
 const CONTEXT_NAME_CONTRACT_RE = /^[A-Za-z_$][A-Za-z0-9_$]+Context$/;
+const BARE_SQL_TABLE_CANDIDATE_RE = /^[a-z][a-z0-9_]{2,63}$/;
 
 function isExplicitContractTarget(target: string): boolean {
   const t = target.trim();
@@ -442,7 +443,7 @@ function isExplicitContractTarget(target: string): boolean {
 
 function isCandidateContractTarget(target: string): boolean {
   const t = target.trim();
-  return isExplicitContractTarget(t) || ENV_CONST_CONTRACT_RE.test(t) || CONTEXT_NAME_CONTRACT_RE.test(t);
+  return isExplicitContractTarget(t) || ENV_CONST_CONTRACT_RE.test(t) || CONTEXT_NAME_CONTRACT_RE.test(t) || BARE_SQL_TABLE_CANDIDATE_RE.test(t);
 }
 
 interface NativeContractRow {
@@ -541,6 +542,11 @@ async function tryNativeContractStateMap(
   includeExternalRepos = false,
 ): Promise<StateMapResult | undefined> {
   if (!isCandidateContractTarget(target)) return undefined;
+  const isBareSqlCandidate = !isExplicitContractTarget(target)
+    && !ENV_CONST_CONTRACT_RE.test(target.trim())
+    && !CONTEXT_NAME_CONTRACT_RE.test(target.trim())
+    && BARE_SQL_TABLE_CANDIDATE_RE.test(target.trim());
+  const effectiveContractQuery = isBareSqlCandidate ? `sql:${target.trim()}` : target;
   let matchedRoot: string | undefined;
   let data: NativeContractsResponse | undefined;
   let sawCold = false;
@@ -550,7 +556,7 @@ async function tryNativeContractStateMap(
       operation: "pi_nav_graph_query",
       args: {
         op: "contracts",
-        target,
+        target: effectiveContractQuery,
         limit: 100,
         includeTests,
         ...(includeExternalRepos ? { includeExternalRepos: true } : {}),
@@ -563,7 +569,7 @@ async function tryNativeContractStateMap(
   for (const root of candidateRoots) {
     try {
       let cand = await queryOnce(root);
-      if ((!cand || cand.ready !== true || cand.contractsIndexed !== true) && isExplicitContractTarget(target) && isSafeGraphSyncRoot(root)) {
+      if ((!cand || cand.ready !== true || cand.contractsIndexed !== true) && (isExplicitContractTarget(target) || isBareSqlCandidate) && isSafeGraphSyncRoot(root)) {
         // Synchronous bounded warmup on cold/stale schema for explicit cross-stack protocol queries
         // (`POST /api/...`, `sql:orders`, `Symbol.for(...)`, `qp:*`, etc.) so Turn-1 hits immediately.
         try {
