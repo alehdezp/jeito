@@ -13,7 +13,7 @@ import { extractBlockSymbolInfo, resolveStructuralBlocks } from "./structural-bl
 import { buildFactualBoundaryInventory } from "./boundary-inventory.ts";
 import { queryHumanWhyArcs } from "./human-why-arcs.ts";
 import {
-  escapeRegExp, findBalancedTypeLines, findDirectImportersFast,
+  CODE_EDGE_EXTS, escapeRegExp, findBalancedTypeLines, findDirectImportersFast,
   findSiblingTestFile, HIGH_PRIORITY_CODE_DIRS, JS_TS_EXTS, LOW_PRIORITY_DIRS, PI_NAV_RESOLVE_EXTS,
   PRIMITIVE_TYPES, resolveLocalTypeDefs, resolveOutgoingWorkspaceImports,
   type OutgoingImportItem, type OutgoingImportSymbolSpan,
@@ -1995,4 +1995,75 @@ export async function buildCausalNeighborhood(request: CausalNeighborhoodRequest
     text: sectionBlocks.join("\n\n"),
     complete: true,
   };
+}
+
+const MONOLITH_CALLEE_SKIP_NAMES = new Set([
+  "if", "for", "while", "switch", "catch", "return", "throw", "typeof", "delete", "await",
+  "async", "function", "class", "new", "super", "import", "require", "String", "Number",
+  "Boolean", "Array", "Object", "Map", "Set", "Promise", "Error", "RegExp", "Date", "Math", "JSON",
+]);
+
+// Silent-Until-Anomaly jump line for explicit line-range reads inside large (>=800L) monolith files:
+// emits 0 bytes on normal files, full reads, symbol reads, or slices with 0 out-of-range same-file callees.
+export async function buildMonolithOutOfRangeCalleesFooter(params: {
+  canonicalPath: string;
+  intervals: readonly Interval[];
+  minMonolithLines?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<string | undefined> {
+  const ext = extname(params.canonicalPath).toLowerCase();
+  if (!CODE_EDGE_EXTS.has(ext) || !params.intervals.length) return undefined;
+  const meta = fileDigestAndMeta(params.canonicalPath);
+  const minLines = params.minMonolithLines ?? 800;
+  if (!meta || meta.lines.length < minLines || meta.normalized.length > 2 * 1024 * 1024) return undefined;
+
+  let viewedLineCount = 0;
+  for (const iv of params.intervals) viewedLineCount += Math.max(0, iv.end - iv.start + 1);
+  if (viewedLineCount >= meta.lines.length * 0.85) return undefined;
+
+  const overlapsViewed = (start: number, end: number): boolean =>
+    params.intervals.some((iv) => start <= iv.end && end >= iv.start);
+
+  const sliceChunks: string[] = [];
+  for (const iv of params.intervals) {
+    const lo = Math.max(1, iv.start);
+    const hi = Math.min(meta.lines.length, iv.end);
+    if (hi >= lo) sliceChunks.push(meta.lines.slice(lo - 1, hi).join("\n"));
+  }
+  if (!sliceChunks.length) return undefined;
+  const maskedSlice = blankOutStringsAndComments(sliceChunks.join("\n"), ext);
+  const calledNames = new Set<string>();
+  const callRe = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+  let m: RegExpExecArray | null;
+  while ((m = callRe.exec(maskedSlice)) !== null) {
+    const ident = m[1]!;
+    if (!MONOLITH_CALLEE_SKIP_NAMES.has(ident)) calledNames.add(ident);
+  }
+  if (calledNames.size === 0) return undefined;
+
+  const resolved = await resolveStructuralBlocks({
+    path: params.canonicalPath,
+    text: meta.normalized,
+    timeoutMs: params.timeoutMs ?? 250,
+    signal: params.signal,
+  }).catch(() => undefined);
+  if (!resolved?.blocks?.length) return undefined;
+
+  const containerKinds = new Set(["class", "struct", "interface", "impl", "module", "namespace", "enum", "trait", "type"]);
+  const infos = extractBlockSymbolInfo(resolved.blocks, meta.lines);
+  const matched: Array<{ label: string; start: number; end: number }> = [];
+  const seenName = new Set<string>();
+  for (const info of infos) {
+    if (containerKinds.has(info.block.kind.toLowerCase())) continue;
+    if (overlapsViewed(info.block.start, info.block.end)) continue;
+    if (!calledNames.has(info.name) || seenName.has(info.qualifiedName)) continue;
+    seenName.add(info.qualifiedName);
+    matched.push({ label: info.qualifiedName, start: info.block.start, end: info.block.end });
+  }
+  if (matched.length === 0) return undefined;
+  matched.sort((a, b) => a.start - b.start);
+  const shown = matched.slice(0, 6).map((item) => `${item.label} (:${item.start}..${item.end})`);
+  const extra = matched.length > 6 ? ` (+${matched.length - 6} more)` : "";
+  return `[Same-file callees outside range] ${shown.join(" · ")}${extra}`;
 }

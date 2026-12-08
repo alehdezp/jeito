@@ -17,7 +17,7 @@ import { attachGitHeadShiftNotice } from "../core/git-head-guard.ts";
 import { detectProjectRoot } from "../core/project-root.ts";
 import { formatReadEdgesFooter, hasShownCodemodeEdges, hasShownEdgesFooter, isAmbientEdgesEnabled, isTestLikePath, markCodemodeEdgesShown, markEdgesFooterShown, resolveReadEdges, type ReadEdgesData } from "../core/edges-footer.ts";
 import { normalizeReadArgs } from "../core/intent-normalizer.ts";
-import { buildCompactSymbolConnectedFooter, buildConnectedSlice } from "../core/connected-slice.ts";
+import { buildCompactSymbolConnectedFooter, buildConnectedSlice, buildMonolithOutOfRangeCalleesFooter } from "../core/connected-slice.ts";
 import { evaluateExpectation } from "../core/expect-check.ts";
 import { getSessionSeenLedger, resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { isSecretWorkspacePath, redactText } from "../core/redaction.ts";
@@ -1798,6 +1798,38 @@ export function registerReadTool(
           } catch {
             // Best-effort compact connected footer never blocks or fails read.
           }
+        }
+        if (
+          isAmbientEdgesEnabled()
+          && playbookRes.kind !== "resolved"
+          && !symbolHint
+          && Boolean(parsedTarget.selector)
+          && !explicitFull
+          && !result.summarized
+          && !result.full
+          && !isRefused
+          && !result.raw
+          && !result.image
+          && !result.isDirectory
+          && !isConditionalHash
+          && result.canonicalPath
+          && Array.isArray(result.intervals)
+          && result.intervals.length > 0
+        ) {
+          try {
+            const monolithFooter = await buildMonolithOutOfRangeCalleesFooter({
+              canonicalPath: result.canonicalPath,
+              intervals: result.intervals,
+              timeoutMs: 250,
+              signal,
+            });
+            if (monolithFooter) {
+              const candidate = `${text}\n${monolithFooter}`;
+              if (referenceTokenCount(candidate) <= tokenCeiling) {
+                text = candidate;
+              }
+            }
+          } catch {}
         }
         if (
           playbookRes.kind !== "resolved"

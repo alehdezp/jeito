@@ -119,7 +119,38 @@ export function registerFindTool(
         });
         let zeroProbe: Awaited<ReturnType<typeof probeZeroVisibility>> | undefined;
         for (let attempt = 0; attempt < 2; attempt++) {
-          const output = await callNative({ root, operation: "pi_nav_files", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
+          let output = await callNative({ root, operation: "pi_nav_files", args: { ...nativeArgs }, timeoutMs: 20_000, signal });
+          let candidateCapProjectRescueNote = "";
+          if (
+            request.visibility === "all"
+            && Number(output.structured?.completeness?.returned ?? 0) === 0
+            && output.structured?.completeness?.complete === false
+            && String(output.structured?.completeness?.reason ?? "") === "candidate_cap"
+          ) {
+            const allRequestedPatterns = [
+              ...(typeof request.pattern === "string" ? [request.pattern] : []),
+              ...(Array.isArray(request.patterns) ? request.patterns : []),
+            ];
+            const targetsIgnoredTree = allRequestedPatterns.some((p) =>
+              /(?:^|\/|\*)(?:node_modules|\.git|target|\.runtime|vendor)(?:\/|\*|$)/i.test(String(p)),
+            );
+            if (!targetsIgnoredTree) {
+              try {
+                const rescued = await callNative({
+                  root,
+                  operation: "pi_nav_files",
+                  args: { ...nativeArgs, visibility: "project" },
+                  timeoutMs: 20_000,
+                  signal,
+                });
+                const rescuedReturned = Number(rescued.structured?.completeness?.returned ?? 0);
+                if (rescuedReturned > 0) {
+                  output = rescued;
+                  candidateCapProjectRescueNote = `\n\nNote: unfiltered visibility:'all' hit candidate_cap inside ignored dependency trees; showing ${rescuedReturned} project-visible match(es).`;
+                }
+              } catch {}
+            }
+          }
           // The backend owns complete entry units. A single bounded rescan
           // reuses its fitter rather than parsing or clipping a rendered list.
           let text = request.visibility === "project" ? output.text.replace("— complete", "— complete under project ignore rules") : output.text;
@@ -244,7 +275,7 @@ export function registerFindTool(
           }
           const interpretation = returned === 0 && complete
             ? (escalationText ? "" : `\n\n0 matches (visibility=${String(request.visibility)}; not an exact path-existence check).`)
-            : !complete && !softLimitNote ? `\n\nPartial discovery (${String(completeness.reason ?? "unknown")}); absence not established.` : "";
+            : !complete && !softLimitNote ? `\n\nPartial discovery (${String(completeness.reason ?? "unknown")}); absence not established.` : candidateCapProjectRescueNote;
           // Precision Blast-Radius Hub Cue on focused file finds in multi-file repos (>20 files):
           // 0 cues on leaf files, directories, broad sweeps (>15 hits), or <=20-file repos.
           let hubCueText = "";
