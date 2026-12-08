@@ -27,6 +27,7 @@ extensions/idle-hibernate/bin/pi-sup
 .pi/goals/
 .pi/plans/
 .pi/experiments/
+.pi/handoff/
 .pi/subagents.json
 .pi/subagent-schedules/
 agents/findings/

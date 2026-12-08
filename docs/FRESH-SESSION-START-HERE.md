@@ -7,12 +7,12 @@ updated: "2026-12-08"
 status: active
 owns: "Zero-code-reading whole-system map, honest post-mortem (unknown root cause), git state map, and fresh-session operating discipline"
 audience: contributor
-related: [README.md, harness-evolution-protocol.md, behavioral-contract/README.md, behavioral-contract/evaluation-protocol.md, evolution/ATLAS.md, evolution/IDEAS-AND-EXPERIMENTS.md, ../skills/subagent-mastery/SKILL.md]
+related: [FOUNDER-VISION-AND-MISTAKES-PLAYBOOK.md, README.md, harness-evolution-protocol.md, behavioral-contract/README.md, behavioral-contract/evaluation-protocol.md, evolution/ATLAS.md, evolution/IDEAS-AND-EXPERIMENTS.md, ../skills/subagent-mastery/SKILL.md]
 ---
 
 # Fresh Session Start Here — Whole-System View & Operating Mandate
 
-**Read this entire document BEFORE reading any `.ts` or `.rs` source code.**
+**Read this document together with [`FOUNDER-VISION-AND-MISTAKES-PLAYBOOK.md`](FOUNDER-VISION-AND-MISTAKES-PLAYBOOK.md) BEFORE reading any `.ts` or `.rs` source code.** *(For the founder's exact raw words on any topic across all 301 prompts from the last two weeks, search or slice `.pi/handoff/founder-prompts-chronicle.md` on demand.)*
 
 You are starting a fresh session because the previous 3-day session lost its bearings, grew overconfident, piled on over a hundred commits of guesses, chopped prompts without justification, and ended up with a harness that lost head-to-head engineering quality comparisons against bare **Stock Pi** (Pi with zero `jeito` extensions — just raw `read`, `edit`, `write`, `bash`).
 
