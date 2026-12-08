@@ -23,7 +23,7 @@ related: [README.md, mentality-and-reasoning.md, hooks-and-teaching.md]
 - **Acceptable Skip:** Empty greenfield folder; localized 1-file edit; or searching symbols that don't yet exist in non-test source (only in newly injected tests).
 - **Degradation Red Flags:**
   - `0` `refs` calls (and `0` `<thinking>` mentions) on multi-file refactors in Go/Rust/Python/TS where caller/coupling topology is the core question (`grafana-ts`, `k6-go`), replaced by giant pipe-regex `grep` or `bash("git grep")`.
-  - `[STATE MAP: graph.sqlite]` returning `writers=0 · INCOMPLETE` because Rust SQLite writers (`graph.rs`) weren't detected (`P6-pushback` T4).
+  - `[STATE MAP]` returning `writers=0 · INCOMPLETE` because Rust SQLite writers weren't detected, or counting Rust `#[cfg(test)]` modules as production writers and emitting borrowed JS event-loop risk heuristics on non-JS files.
   - Capping `queries[]` at 5 or deprioritizing needed test call sites when refactoring against locked tests.
 
 ### 1.2 `grep` — Exact & Ranked Search
@@ -40,7 +40,7 @@ related: [README.md, mentality-and-reasoning.md, hooks-and-teaching.md]
 - **Degradation Red Flags:**
   - Re-reading a file **the agent itself authored** just to satisfy unseen-line guards (`recli` 13× `app.py`).
   - `>=4` blind range slices of the same file (`Battleship slicing`), or `read({ paths })` dropping tail lines from `continue: read(...)`.
-  - Missing imports/constants forcing catch-up `:1..45` reads (`P6-pushback` summarizing `read-renderer.ts` hid `DEFAULT_EXACT_LINES` at line 20 vs Stock Pi seeing it on Turn 1).
+  - Missing top-level imports/constants in large-file summaries forcing catch-up `:1..45` reads (hiding an already-raised threshold constant near the top of a renderer file).
   - Silent `0`-hit false negatives in `read({ path, grep })` on long JSONL lines or `{col}` glob collisions.
 
 ### 1.4 `edit` — Atomic Multi-File Mutation

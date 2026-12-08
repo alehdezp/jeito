@@ -29,6 +29,7 @@ export interface StateMapResult {
   readers: StateAccessSite[];
   risks: string[];
   unresolvedAccessors?: string[];
+  excludedCfgTestFiles?: number;
   source?: "native-contract-graph" | "fallback-scan";
   canonicalContract?: string;
   text: string;
@@ -46,6 +47,126 @@ const GENERIC_STATE_TARGETS = new Set([
 const MAX_SCAN_FILES = 1_500;
 const MAX_FILE_BYTES = 1_024 * 1024;
 const MAX_OUTPUT_LINES = 18;
+const JS_TS_EXTS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"]);
+const RUST_INNER_CFG_TEST_RE = /^\s*#!\s*\[\s*cfg\s*\(\s*(?:test\b|all\s*\(\s*test\b)/;
+const RUST_OUTER_CFG_TEST_RE = /^\s*#\s*\[\s*cfg\s*\(\s*(?:test\b|all\s*\(\s*test\b)/;
+
+function isJsTsPath(filePath: string): boolean {
+  return JS_TS_EXTS.has(extname(filePath).toLowerCase());
+}
+
+/**
+ * Mask lines inside Rust `#[cfg(test)]` / `#![cfg(test)]` items while preserving 1:1 line numbers.
+ * Handles nested braces, lifetimes (`'a`), char literals (`'{'`), and Rust raw strings (`r#"..."#`).
+ */
+export function maskRustCfgTestLines(strippedLines: string[]): {
+  lines: string[];
+  maskedLines: string[];
+  excludedLines: number;
+  excludedBlocks: number;
+} {
+  const out = [...strippedLines];
+  const maskedLines: string[] = [];
+  let excludedLines = 0;
+  let excludedBlocks = 0;
+
+  const maskLine = (idx: number) => {
+    if (out[idx] !== "") {
+      maskedLines.push(out[idx]!);
+      out[idx] = "";
+      excludedLines++;
+    }
+  };
+
+  for (let i = 0; i < out.length; i++) {
+    const line = out[i] ?? "";
+    if (RUST_INNER_CFG_TEST_RE.test(line)) {
+      excludedBlocks++;
+      for (let j = i; j < out.length; j++) maskLine(j);
+      break;
+    }
+    if (!RUST_OUTER_CFG_TEST_RE.test(line)) continue;
+
+    excludedBlocks++;
+    let braceDepth = 0;
+    let sawOpenBrace = false;
+    let inDoubleQuote = false;
+    let rawStringHashes = -1;
+    let j = i;
+
+    for (; j < out.length; j++) {
+      const cur = out[j] ?? "";
+      maskLine(j);
+      let terminatedBySemi = false;
+      for (let k = 0; k < cur.length; k++) {
+        const ch = cur[k]!;
+        if (rawStringHashes >= 0) {
+          if (ch === '"') {
+            let h = 0;
+            while (h < rawStringHashes && cur[k + 1 + h] === "#") h++;
+            if (h === rawStringHashes) {
+              k += h;
+              rawStringHashes = -1;
+            }
+          }
+          continue;
+        }
+        if (inDoubleQuote) {
+          if (ch === "\\") {
+            k++;
+          } else if (ch === '"') {
+            inDoubleQuote = false;
+          }
+          continue;
+        }
+        if (ch === "r" && (k === 0 || !/[A-Za-z0-9_]/.test(cur[k - 1]!))) {
+          let h = 0;
+          while (cur[k + 1 + h] === "#") h++;
+          if (cur[k + 1 + h] === '"') {
+            k += 1 + h;
+            rawStringHashes = h;
+            continue;
+          }
+        }
+        if (ch === '"') {
+          inDoubleQuote = true;
+          continue;
+        }
+        if (ch === "'") {
+          // Skip Rust char literals like `'{'`, `'}'`, `'\''`, `'\n'`, `'\u{7b}'`, but NOT lifetimes like `'a`
+          if (cur[k + 1] === "\\") {
+            const closeIdx = cur.indexOf("'", k + 2);
+            if (closeIdx > k && closeIdx - k <= 12) {
+              k = closeIdx;
+              continue;
+            }
+          } else if (cur[k + 2] === "'") {
+            k += 2;
+            continue;
+          }
+          continue;
+        }
+        if (ch === "{") {
+          braceDepth++;
+          sawOpenBrace = true;
+        } else if (ch === "}") {
+          braceDepth--;
+          if (sawOpenBrace && braceDepth <= 0) break;
+        } else if (ch === ";" && !sawOpenBrace) {
+          // Semicolon-terminated item such as `#[cfg(test)] mod tests;` or `#[cfg(test)] use ...;`
+          if (j > i || cur.indexOf("]") < k) {
+            terminatedBySemi = true;
+            break;
+          }
+        }
+      }
+      if (terminatedBySemi || (sawOpenBrace && braceDepth <= 0)) break;
+    }
+    i = j;
+  }
+
+  return { lines: out, maskedLines, excludedLines, excludedBlocks };
+}
 
 function escapeRe(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -348,16 +469,20 @@ function formatStateMapOutput(params: {
   effectiveReaders: StateAccessSite[];
   risks: string[];
   unresolvedAccessors?: string[];
+  excludedCfgTestFiles?: number;
   complete: boolean;
   source: "native-contract-graph" | "fallback-scan";
   canonicalContract?: string;
 }): StateMapResult {
   const { target, effectiveWriters, effectiveReaders, risks, complete, source, canonicalContract } = params;
   const unresolvedAccessors = params.unresolvedAccessors ?? [];
+  const excludedCfgTestFiles = params.excludedCfgTestFiles ?? 0;
   const writerFiles = new Set(effectiveWriters.map(w => w.path));
   const readerFiles = new Set(effectiveReaders.map(r => r.path));
+  const methodLabel = source === "native-contract-graph" ? "native contract graph" : "lexical scan";
+  const cfgTestNote = excludedCfgTestFiles > 0 ? ` (+${excludedCfgTestFiles} #[cfg(test)] excluded)` : "";
   const lines: string[] = [
-    `[STATE MAP: ${target}] writers=${effectiveWriters.length} (${writerFiles.size} files) · readers=${effectiveReaders.length} (${readerFiles.size} files)${!complete ? " · INCOMPLETE (unresolved accessors)" : ""}`,
+    `[STATE MAP: ${target}] writers=${effectiveWriters.length} (${writerFiles.size} files) · readers=${effectiveReaders.length} (${readerFiles.size} files)${cfgTestNote} · method: ${methodLabel}${!complete ? " · INCOMPLETE (unresolved accessors)" : ""}`,
   ];
   const fmtSite = (s: StateAccessSite) => {
     const tagStr = s.contexts.length > 0 ? ` [${s.contexts.join(", ")}]` : "";
@@ -403,6 +528,7 @@ function formatStateMapOutput(params: {
     source,
     ...(canonicalContract ? { canonicalContract } : {}),
     ...(unresolvedAccessors.length > 0 ? { unresolvedAccessors } : {}),
+    ...(excludedCfgTestFiles > 0 ? { excludedCfgTestFiles } : {}),
     text: lines.slice(0, MAX_OUTPUT_LINES).join("\n"),
   };
 }
@@ -778,7 +904,9 @@ export async function buildStateMap(
     stripped: string;
     strippedLines: string[];
     fileHasSyncSqlite: boolean;
+    maskedCfgTestText: string;
   }>();
+  const excludedCfgTestFiles = new Set<string>();
   let cachedRawBytes = 0;
   const MAX_CACHED_RAW_BYTES = 48 * 1024 * 1024;
 
@@ -808,7 +936,17 @@ export async function buildStateMap(
     const raw = rawOverride ?? getFileRaw(entry.abs);
     if (raw === undefined) return undefined;
     const normalized = normalizeToLF(stripBom(raw).text);
-    const stripped = stripCommentsPreserveLines(normalized, entry.ext);
+    const commentStripped = stripCommentsPreserveLines(normalized, entry.ext);
+    let strippedLines = commentStripped.split("\n");
+    let maskedCfgTestText = "";
+    if (entry.ext === ".rs" && !targetIsInTests) {
+      const masked = maskRustCfgTestLines(strippedLines);
+      if (masked.excludedBlocks > 0) {
+        strippedLines = masked.lines;
+        maskedCfgTestText = masked.maskedLines.join("\n");
+      }
+    }
+    const stripped = strippedLines.join("\n");
     const parsed = {
       rel: entry.rel,
       ext: entry.ext,
@@ -816,8 +954,9 @@ export async function buildStateMap(
       raw,
       origLines: normalized.split("\n"),
       stripped,
-      strippedLines: stripped.split("\n"),
+      strippedLines,
       fileHasSyncSqlite: /\b(?:DatabaseSync|better-sqlite3|node:sqlite|sqlite3|rusqlite|Connection::open)\b/.test(stripped),
+      maskedCfgTestText,
     };
     if (cachedRawBytes + raw.length <= MAX_CACHED_RAW_BYTES) {
       fileCache.set(entry.abs, parsed);
@@ -881,6 +1020,9 @@ export async function buildStateMap(
   ) => {
     const parsed = loadParsedFile(entry, raw);
     if (!parsed) return;
+    if (parsed.maskedCfgTestText && opts.triggerRe.test(parsed.maskedCfgTestText)) {
+      excludedCfgTestFiles.add(parsed.rel);
+    }
     const { rel, ext, strippedLines, fileHasSyncSqlite } = parsed;
     const triggerIsPathOrLiteral = opts.isPrimaryPass ? isPathOrLiteral : false;
     const anyMatchedSqlite = Boolean(opts.matchedAccessors?.some(a => a.isSqlite));
@@ -1263,12 +1405,15 @@ export async function buildStateMap(
     risks.push(`timer/interval writer (${first.path}:${first.line}) can interleave with concurrent access`);
   }
   const syncSqliteSites = [...effectiveWriters, ...effectiveReaders].filter(s => s.contexts.includes("sync-sqlite"));
-  const httpSyncSqlite = syncSqliteSites.filter(s => s.contexts.includes("http-handler"));
-  if (httpSyncSqlite.length > 0) {
-    const first = httpSyncSqlite[0]!;
-    risks.push(`sync-sqlite I/O on HTTP handler (${first.path}:${first.line}) risks event-loop stall`);
-  } else if (syncSqliteSites.length > 0 && writerFiles.size >= 2) {
-    risks.push(`sync-sqlite across ${writerFiles.size} writer files risks SQLITE_BUSY / event-loop stall`);
+  const jsTsSyncSqliteSites = syncSqliteSites.filter(s => isJsTsPath(s.path));
+  const jsTsSyncSqliteFiles = new Set(jsTsSyncSqliteSites.map(s => s.path));
+  const jsTsWriterFiles = new Set(effectiveWriters.filter(w => isJsTsPath(w.path)).map(w => w.path));
+  const jsTsHttpSyncSqlite = jsTsSyncSqliteSites.filter(s => s.contexts.includes("http-handler"));
+  if (jsTsHttpSyncSqlite.length > 0) {
+    const first = jsTsHttpSyncSqlite[0]!;
+    risks.push(`sync-sqlite calls inside HTTP handler (${first.path}:${first.line})`);
+  } else if (jsTsSyncSqliteSites.length > 0 && jsTsWriterFiles.size >= 2) {
+    risks.push(`sync-sqlite calls in ${jsTsSyncSqliteFiles.size} JS/TS files (${jsTsWriterFiles.size} writer files)`);
   }
   const unlockedWriters = effectiveWriters.filter(w => w.contexts.includes("unlocked-write"));
   if (unlockedWriters.length >= 2 && writerFiles.size >= 2) {
@@ -1347,6 +1492,7 @@ export async function buildStateMap(
     effectiveReaders,
     risks,
     unresolvedAccessors,
+    excludedCfgTestFiles: excludedCfgTestFiles.size,
     complete,
     source: "fallback-scan",
   });
