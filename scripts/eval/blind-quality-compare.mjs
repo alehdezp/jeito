@@ -160,7 +160,7 @@ export function scrubHarnessTells(text) {
     .replace(/\*\*Needs Your Decision:\*\*/g, "**Open Questions:**")
     .replace(/\*\*Rejected Rivals:\*\*/g, "**Discarded Options:**")
     .replace(/\*\*Open Forks:\*\*/g, "**Open Trade-Offs:**")
-    .slice(0, 24_000);
+    .replace(/^([\s\S]{64000})[\s\S]+$/, "$1\n\n[TRUNCATED AT 64 KB BY EVALUATOR BUNDLE CAP]");
 }
 
 export function parseWinnerFromVerdict(verdictText) {

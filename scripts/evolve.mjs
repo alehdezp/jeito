@@ -553,7 +553,10 @@ Commands:
       Mandatory --both-orders blind quality comparison (or Post-Win Cold Ceiling Contrast in --mode ceiling).
 
   node scripts/evolve.mjs lineage <list|verify|record> [--json '<payload>']
-      Inspect, verify, or append durable experiment lineage in docs/evolution/LINEAGE.jsonl.`);
+      Inspect, verify, or append durable experiment lineage in docs/evolution/LINEAGE.jsonl.
+
+  node scripts/evolve.mjs worktree <prep|clean> [--primary /path/to/primary-jeito]
+      Link (prep) or remove (clean) gitignored .runtime / node_modules symlinks in an isolated evolution worktree.`);
 }
 
 async function runCli() {
@@ -682,6 +685,41 @@ async function runCli() {
       return;
     }
     console.log(JSON.stringify(rows, null, 2));
+    return;
+  }
+
+  if (subcmd === "worktree") {
+    const [action, ...wRest] = rest;
+    const { flags } = parseFlags(wRest);
+    const links = [
+      "node_modules",
+      "extensions/shell/.runtime",
+      "extensions/codeweave-pi/node_modules",
+      "extensions/draft-lift/node_modules",
+      "extensions/tooltap/node_modules",
+    ];
+    if (action === "clean") {
+      for (const rel of links) {
+        spawnSync("rm", ["-f", join(REPO_ROOT, rel)]);
+      }
+      console.log("Cleaned temporary worktree runtime symlinks.");
+      return;
+    }
+    const wtOut = execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: REPO_ROOT, encoding: "utf8" });
+    const firstWt = /^worktree\s+(.+)$/m.exec(wtOut)?.[1]?.trim();
+    const primary = typeof flags.primary === "string" ? resolve(flags.primary) : firstWt;
+    if (!primary || resolve(primary) === REPO_ROOT) {
+      console.log("Already in primary worktree or no primary found; nothing to symlink.");
+      return;
+    }
+    for (const rel of links) {
+      const src = join(primary, rel);
+      const dst = join(REPO_ROOT, rel);
+      if (existsSync(src) && !existsSync(dst)) {
+        spawnSync("ln", ["-sfn", src, dst]);
+      }
+    }
+    console.log(`Linked runtime/node_modules from ${primary} into ${REPO_ROOT}.`);
     return;
   }
 
