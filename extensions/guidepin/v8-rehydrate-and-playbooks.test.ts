@@ -351,3 +351,70 @@ test("Step 0A: mid-turn compress attaches capsule without double-firing subagent
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("EXP-004: Post-compress capsule places Verbatim Human-Intent Spine above code #HASHes, filters automated subagent wakes, ignores untouched stale goal.md, and strips YAML frontmatter on session-touched goal.md", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jeito-exp004-spine-"));
+  const stateHome = join(dir, ".nav-state");
+  try {
+    mkdirSync(join(dir, ".pi", "goals", "stale-october"), { recursive: true });
+    mkdirSync(join(dir, ".pi", "goals", "active-session"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "code.ts"), "export const x = 1;\n", "utf8");
+    writeFileSync(
+      join(dir, ".pi", "goals", "stale-october", "goal.md"),
+      "---\ntitle: \"Stale October Goal\"\n---\n# Stale outcome that must NEVER be injected\n",
+      "utf8",
+    );
+    const activeGoalPath = join(dir, ".pi", "goals", "active-session", "goal.md");
+    writeFileSync(
+      activeGoalPath,
+      "---\ntitle: \"Active Goal\"\ncreated: 2026-12-08\n---\n## 1. Real Outcome\n- Never sacrifice thinking sharpness for token vanity; resist code-gravity drift.\n",
+      "utf8",
+    );
+
+    const sessionId = "exp004-sess";
+    const frameDir = join(stateHome, "frames", sessionId);
+    mkdirSync(frameDir, { recursive: true });
+    const db = new DatabaseSync(join(frameDir, "frames.sqlite"));
+    db.exec(`
+      CREATE TABLE pins (id INTEGER PRIMARY KEY, kind TEXT, frame_id TEXT, summary TEXT, created_at INTEGER);
+      CREATE TABLE frames (canonical_id TEXT, tool TEXT, storage TEXT, body TEXT, blob_path TEXT, preview TEXT, created_ms INTEGER);
+    `);
+    const ins = db.prepare("INSERT INTO frames (canonical_id, tool, storage, body, preview, created_ms) VALUES (?, ?, 'inline', ?, ?, ?)");
+    ins.run("prompt:1", "prompt", "Build a 20x greenfield co-worker, not a closed benchmark assistant.", "Build a 20x...", 1000);
+    ins.run("prompt:2", "prompt", 'Persistent specialist "council-a" completed task 12345 and is idle.', "Persistent specialist...", 2000);
+    ins.run("prompt:3", "prompt", "Do NOT measure progress only via P1-ts; preserve sharpness across compression.\n\n[Zoom-Out Check] Goal is sacred...", "Do NOT measure...", 3000);
+    db.close();
+
+    const withoutGoalTouch = buildInTurnPostCompressRehydration({
+      cwd: dir,
+      sessionId,
+      stateHome,
+      workingSet: [{ path: "src/code.ts", canonicalPath: join(dir, "src", "code.ts"), op: "edit", at: 10 }],
+    });
+    assert.equal(withoutGoalTouch.text.includes("Stale October Goal"), false);
+    assert.equal(withoutGoalTouch.text.includes("Persistent specialist"), false, "automated subagent wakes must be excluded from Human-Intent Spine");
+    assert.equal(withoutGoalTouch.text.includes("[Zoom-Out Check]"), false, "hook banners must be stripped from Human-Intent Spine");
+    assert.match(withoutGoalTouch.text, /Verbatim Human-Intent Spine/);
+    assert.match(withoutGoalTouch.text, /Build a 20x greenfield co-worker/);
+    assert.match(withoutGoalTouch.text, /Do NOT measure progress only via P1-ts/);
+    assert.ok(
+      withoutGoalTouch.text.indexOf("Verbatim Human-Intent Spine") < withoutGoalTouch.text.indexOf("Active Working Set (current disk #HASHes):"),
+      "Human-Intent Spine must appear ABOVE code #HASHes to prevent code-gravity takeover",
+    );
+
+    const withGoalTouch = buildInTurnPostCompressRehydration({
+      cwd: dir,
+      sessionId,
+      stateHome,
+      workingSet: [
+        { path: ".pi/goals/active-session/goal.md", canonicalPath: activeGoalPath, op: "edit", at: 20 },
+        { path: "src/code.ts", canonicalPath: join(dir, "src", "code.ts"), op: "edit", at: 10 },
+      ],
+    });
+    assert.equal(withGoalTouch.text.includes("created: 2026-12-08"), false, "YAML frontmatter must be stripped");
+    assert.match(withGoalTouch.text, /Never sacrifice thinking sharpness for token vanity/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

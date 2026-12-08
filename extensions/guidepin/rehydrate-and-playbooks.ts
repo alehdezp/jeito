@@ -13,7 +13,7 @@ export const USED_PING_OR_PIPE_SYMBOL = Symbol.for("pi.jeito.usedPingOrPipe.v1")
 
 export const REHYDRATE_MAX_TOTAL_BYTES = 48 * 1024;
 export const REHYDRATE_MAX_FILE_BYTES = 16 * 1024;
-export const STANDING_CAPSULE_MAX_BYTES = 4 * 1024;
+export const STANDING_CAPSULE_MAX_BYTES = 6 * 1024;
 export const MAX_REHYDRATE_TARGETS = 12;
 export const MAX_WORKING_SET_FILES = 8;
 export const MAX_BOUNDARY_CONTRACT_LINES = 80;
@@ -383,28 +383,112 @@ export function extractStandingPolicySummary(activeAppendPath: string, maxChars 
   }
 }
 
-function readActiveGoalExcerpt(cwd: string, maxChars = 480): string {
-  const goalsRoot = join(cwd, ".pi", "goals");
-  if (!existsSync(goalsRoot)) return "";
+const AUTOMATED_NON_HUMAN_PROMPT_RE =
+  /^(?:Persistent specialist\s+"[^"]+"\s+completed|\[Subagent\s+"|Subagent status:|The subagent_report block below|<subagent_report\b|\[smart:|\[2-strike-invert\]|\[UNRESOLVED FAILING TEST|\[L2_FLAKY_UNRESOLVED)/i;
+
+function stripTrailingHookBanners(rawPrompt: string): string {
+  return rawPrompt
+    .replace(/\n*\[Zoom-Out Check\][\s\S]*$/i, "")
+    .replace(/\n*\[Alignment Check\][\s\S]*$/i, "")
+    .trim();
+}
+
+function buildHumanIntentSpineFromDb(
+  db: DatabaseSync,
+  frameDir: string,
+  maxChars = 1800,
+): string {
   try {
-    const candidates: Array<{ file: string; mtimeMs: number }> = [];
-    for (const ent of readdirSync(goalsRoot, { withFileTypes: true })) {
-      if (!ent.isDirectory()) continue;
-      const g = join(goalsRoot, ent.name, "goal.md");
-      if (!existsSync(g)) continue;
-      try {
-        const st = statSync(g);
-        if (st.isFile()) candidates.push({ file: g, mtimeMs: st.mtimeMs });
-      } catch {}
+    const rows = db.prepare(`
+      SELECT canonical_id, storage, body, blob_path, preview
+      FROM frames
+      WHERE storage != 'tombstone'
+        AND canonical_id LIKE 'prompt:%'
+      ORDER BY created_ms ASC, rowid ASC
+    `).all() as Array<{
+      canonical_id: string;
+      storage: string;
+      body: string | null;
+      blob_path: string | null;
+      preview: string | null;
+    }>;
+    if (rows.length === 0) return "";
+    let realFrameDir = frameDir;
+    try { realFrameDir = realpathSync(frameDir); } catch {}
+
+    const humanTurns: Array<{ id: string; text: string }> = [];
+    for (const r of rows) {
+      let payload = "";
+      if (typeof r.body === "string" && r.body.trim()) {
+        payload = r.body;
+      } else if (typeof r.blob_path === "string" && r.blob_path.trim()) {
+        const candBlob = isAbsolute(r.blob_path) ? r.blob_path : join(frameDir, r.blob_path);
+        try {
+          const realBlob = realpathSync(candBlob);
+          if (isWithinDir(realFrameDir, realBlob) && !isSensitiveRehydratePath(realBlob)) {
+            payload = readFileSync(realBlob, "utf8");
+          }
+        } catch {}
+      } else if (typeof r.preview === "string") {
+        payload = r.preview;
+      }
+      const cleaned = redactSecretsText(stripTrailingHookBanners(payload)).replace(/\s+/g, " ").trim();
+      if (!cleaned || AUTOMATED_NON_HUMAN_PROMPT_RE.test(cleaned)) continue;
+      humanTurns.push({ id: r.canonical_id, text: cleaned });
     }
-    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    const latest = candidates[0];
-    if (!latest) return "";
-    const rel = relative(cwd, latest.file).replace(/\\/g, "/");
-    const raw = redactSecretsText(readFileSync(latest.file, "utf8")).trim();
-    if (!raw) return "";
-    const excerpt = raw.length <= maxChars ? raw : `${raw.slice(0, maxChars - 1)}…`;
-    return `Active Goal (${rel}):\n${excerpt}`;
+    if (humanTurns.length === 0) return "";
+
+    const selectedIdx = new Set<number>();
+    selectedIdx.add(0);
+    for (let i = Math.max(0, humanTurns.length - 2); i < humanTurns.length; i++) selectedIdx.add(i);
+    if (humanTurns.length > 3) {
+      const middle = humanTurns
+        .map((t, idx) => ({ idx, len: t.text.length }))
+        .filter((x) => !selectedIdx.has(x.idx) && x.len >= 40)
+        .sort((a, b) => b.len - a.len)
+        .slice(0, 2);
+      for (const m of middle) selectedIdx.add(m.idx);
+    }
+    const ordered = [...selectedIdx].sort((a, b) => a - b);
+    const perTurnCap = Math.max(220, Math.floor(maxChars / Math.max(1, ordered.length)));
+    const lines: string[] = [];
+    for (const idx of ordered) {
+      const item = humanTurns[idx]!;
+      const isLatest = idx >= humanTurns.length - 2;
+      const cap = isLatest ? Math.min(640, perTurnCap + 180) : perTurnCap;
+      const excerpt = item.text.length <= cap ? item.text : `${item.text.slice(0, cap - 1)}…`;
+      lines.push(`- [${item.id}${idx === humanTurns.length - 1 ? " · LATEST" : ""}] ${excerpt}`);
+    }
+    const joined = lines.join("\n");
+    const bounded = joined.length <= maxChars ? joined : `${joined.slice(0, maxChars - 1)}…`;
+    return `Verbatim Human-Intent Spine (chronological evolution — latest rulings govern over earlier framing):\n${bounded}`;
+  } catch {
+    return "";
+  }
+}
+
+function stripYamlFrontmatter(markdown: string): string {
+  return markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "").trim();
+}
+
+function readSessionActiveGoalExcerpt(
+  cwd: string,
+  workingSet: ReadonlyArray<WorkingSetEntry>,
+  maxChars = 900,
+): string {
+  const goalTouches = workingSet
+    .filter((w) => /(?:^|[\\/])\.pi[\\/]goals[\\/][^\\/]+[\\/]goal\.md$/i.test(w.canonicalPath))
+    .sort((a, b) => b.at - a.at);
+  const active = goalTouches[0];
+  if (!active || !existsSync(active.canonicalPath)) return "";
+  try {
+    const raw = redactSecretsText(readFileSync(active.canonicalPath, "utf8"));
+    const body = stripYamlFrontmatter(raw);
+    if (!body) return "";
+    const rel = relative(cwd, active.canonicalPath).replace(/\\/g, "/");
+    const display = rel && !rel.startsWith("..") ? rel : active.path;
+    const excerpt = body.length <= maxChars ? body : `${body.slice(0, maxChars - 1)}…`;
+    return `Active Goal (${display} · session-touched notes, subordinate to Human-Intent Spine):\n${excerpt}`;
   } catch {
     return "";
   }
@@ -686,7 +770,69 @@ export function buildInTurnPostCompressRehydration(input: BuildInTurnRehydration
     }
   }
 
-  // 2b. Active Working Set (top 8 recently edited/read + git dirty files with current #HASHes)
+  // 2b. Verbatim Human-Intent Spine + Epistemic Pins FIRST (ABOVE code #HASHes so code gravity never outranks founder intent!)
+  let frameHandlesSection = "";
+  if (input.sessionId) {
+    const frameDir = join(stateHome, "frames", sanitizeFrameSessionKey(input.sessionId));
+    const dbPath = join(frameDir, "frames.sqlite");
+    if (existsSync(dbPath)) {
+      let db: DatabaseSync | undefined;
+      try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        try { db.exec("PRAGMA busy_timeout = 3000;"); } catch {}
+        const humanSpine = buildHumanIntentSpineFromDb(db, frameDir, 1800);
+        if (humanSpine) pushCapsuleSection(humanSpine);
+        const pinRows = db.prepare(`
+          SELECT kind, frame_id, summary
+          FROM pins
+          ORDER BY CASE WHEN kind IN ('ruling', 'dead_end', 'invariant', 'note') THEN 0 ELSE 1 END, created_at DESC, id DESC
+          LIMIT 12
+        `).all() as Array<{ kind: string; frame_id: string | null; summary: string }>;
+        const frameRows = db.prepare(`
+          SELECT canonical_id, tool
+          FROM frames
+          WHERE storage != 'tombstone'
+            AND (canonical_id LIKE 'ev_%' OR canonical_id LIKE 'web:%' OR canonical_id LIKE 'sa:%' OR canonical_id LIKE 'tool:%')
+          ORDER BY created_ms DESC, rowid DESC
+          LIMIT 8
+        `).all() as Array<{ canonical_id: string; tool: string | null }>;
+        if (pinRows.length > 0) {
+          const pinLines = pinRows.map((p) => {
+            const tag = p.frame_id ? `[${p.kind} ${p.frame_id}]` : `[${p.kind}]`;
+            const clean = redactSecretsText(String(p.summary ?? "")).replace(/\s+/g, " ").trim();
+            const short = clean.length > 320 ? `${clean.slice(0, 317)}...` : clean;
+            return `- ${tag} ${short}`;
+          });
+          pushCapsuleSection(`Epistemic Pins (frames.search("<term>") queries pre-compress outputs in <2ms):\n${pinLines.join("\n")}`);
+        }
+        if (frameRows.length > 0) {
+          const handles = frameRows.map((r) => (r.tool && r.canonical_id.startsWith("tool:") ? `${r.canonical_id}(${r.tool})` : r.canonical_id));
+          frameHandlesSection = `Frames: ${handles.join(" · ")}`;
+        }
+      } catch {} finally {
+        if (db) try { db.close(); } catch {}
+      }
+    }
+  }
+
+  // 2c. Session-Active Goal Notes (ONLY if touched in this session, frontmatter-stripped, subordinate to Human-Intent Spine)
+  const goalExcerpt = readSessionActiveGoalExcerpt(realCwd, input.workingSet ?? [], 900);
+  if (goalExcerpt) pushCapsuleSection(goalExcerpt);
+
+  // 2d. JTMS / Verification obligations (never erased by mid-task compress!)
+  const gate = input.completionGateState;
+  if (gate && (gate.unverifiedFiles.length > 0 || gate.unresolvedFailedTestFiles.length > 0)) {
+    const jtmsLines: string[] = [];
+    if (gate.unverifiedFiles.length > 0) {
+      jtmsLines.push(`- Unverified mutated files: ${gate.unverifiedFiles.slice(0, 8).join(", ")}`);
+    }
+    if (gate.unresolvedFailedTestFiles.length > 0) {
+      jtmsLines.push(`- Unresolved failed test files: ${gate.unresolvedFailedTestFiles.slice(0, 6).join(", ")}`);
+    }
+    pushCapsuleSection(`Live Verification Obligations:\n${jtmsLines.join("\n")}`);
+  }
+
+  // 2e. Active Working Set (placed BELOW Human-Intent Spine & Goal so code #HASHes never outrank founder intent!)
   const workingCandidates: Array<{ path: string; canonicalPath: string; op: string }> = [];
   const seenWorking = new Set<string>();
   for (const w of input.workingSet ?? []) {
@@ -722,85 +868,7 @@ export function buildInTurnPostCompressRehydration(input: BuildInTurnRehydration
   if (activeLines.length > 0) {
     pushCapsuleSection(`Active Working Set (current disk #HASHes):\n${activeLines.join("\n")}`);
   }
-
-  // 2c. JTMS / Verification obligations (never erased by mid-task compress!)
-  const gate = input.completionGateState;
-  if (gate && (gate.unverifiedFiles.length > 0 || gate.unresolvedFailedTestFiles.length > 0)) {
-    const jtmsLines: string[] = [];
-    if (gate.unverifiedFiles.length > 0) {
-      jtmsLines.push(`- Unverified mutated files: ${gate.unverifiedFiles.slice(0, 8).join(", ")}`);
-    }
-    if (gate.unresolvedFailedTestFiles.length > 0) {
-      jtmsLines.push(`- Unresolved failed test files: ${gate.unresolvedFailedTestFiles.slice(0, 6).join(", ")}`);
-    }
-    pushCapsuleSection(`Live Verification Obligations:\n${jtmsLines.join("\n")}`);
-  }
-
-  // 2d. Active Goal Anchor
-  const goalExcerpt = readActiveGoalExcerpt(realCwd, 420);
-  if (goalExcerpt) pushCapsuleSection(goalExcerpt);
-
-  // 2e. High-signal Epistemic Pins (frames.sqlite, up to 320 chars/pin!)
-  if (input.sessionId) {
-    const dbPath = join(stateHome, "frames", sanitizeFrameSessionKey(input.sessionId), "frames.sqlite");
-    if (existsSync(dbPath)) {
-      let db: DatabaseSync | undefined;
-      try {
-        db = new DatabaseSync(dbPath, { readOnly: true });
-        try { db.exec("PRAGMA busy_timeout = 3000;"); } catch {}
-        const pinRows = db.prepare(`
-          SELECT kind, frame_id, summary
-          FROM pins
-          ORDER BY CASE WHEN kind IN ('ruling', 'dead_end', 'invariant', 'note') THEN 0 ELSE 1 END, created_at DESC, id DESC
-          LIMIT 12
-        `).all() as Array<{ kind: string; frame_id: string | null; summary: string }>;
-        const frameRows = db.prepare(`
-          SELECT canonical_id, tool
-          FROM frames
-          WHERE storage != 'tombstone'
-            AND (canonical_id LIKE 'ev_%' OR canonical_id LIKE 'web:%' OR canonical_id LIKE 'sa:%' OR canonical_id LIKE 'tool:%')
-          ORDER BY created_ms DESC, rowid DESC
-          LIMIT 8
-        `).all() as Array<{ canonical_id: string; tool: string | null }>;
-        const promptRows = db.prepare(`
-          SELECT canonical_id, preview
-          FROM frames
-          WHERE storage != 'tombstone'
-            AND canonical_id LIKE 'prompt:%'
-          ORDER BY created_ms DESC, rowid DESC
-          LIMIT 2
-        `).all() as Array<{ canonical_id: string; preview: string }>;
-        if (pinRows.length > 0) {
-          const pinLines = pinRows.map((p) => {
-            const tag = p.frame_id ? `[${p.kind} ${p.frame_id}]` : `[${p.kind}]`;
-            const clean = redactSecretsText(String(p.summary ?? "")).replace(/\s+/g, " ").trim();
-            const short = clean.length > 320 ? `${clean.slice(0, 317)}...` : clean;
-            return `- ${tag} ${short}`;
-          });
-          pushCapsuleSection(`Epistemic Pins (frames.search("<term>") queries pre-compress outputs in <2ms):\n${pinLines.join("\n")}`);
-        }
-        if (promptRows.length > 0) {
-          const promptLines = promptRows
-            .map((pr) => {
-              const clean = redactSecretsText(String(pr.preview ?? "")).replace(/\s+/g, " ").trim();
-              if (!clean) return "";
-              const short = clean.length > 140 ? `${clean.slice(0, 137)}...` : clean;
-              return `- [prompt ${pr.canonical_id}] ${short}`;
-            })
-            .filter(Boolean);
-          if (promptLines.length > 0) {
-            pushCapsuleSection(`Recent Prompt Anchors:\n${promptLines.join("\n")}`);
-          }
-        }
-        if (frameRows.length > 0) {
-          const handles = frameRows.map((r) => (r.tool && r.canonical_id.startsWith("tool:") ? `${r.canonical_id}(${r.tool})` : r.canonical_id));
-          pushCapsuleSection(`Frames: ${handles.join(" · ")}`);
-        }
-      } catch {} finally {
-        if (db) try { db.close(); } catch {}
-      }
-    }
-  }
+  if (frameHandlesSection) pushCapsuleSection(frameHandlesSection);
 
   if (refusedTargets.length > 0) {
     pushCapsuleSection(`Rehydrate refusals: ${refusedTargets.join("; ")}`);

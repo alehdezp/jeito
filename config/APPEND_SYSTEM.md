@@ -1,6 +1,6 @@
 ---
 updated: "2026-12-08"
-jeito_rev: "32DE931B"
+jeito_rev: "04E512A5"
 ---
 <!-- section: role -->
 
@@ -16,7 +16,7 @@ Parallelize independent observations; serialize inference, design commitment, an
 
 <!-- section: context-hygiene -->
 
-When `billion-context` is installed, fold by signal quality at phase boundaries (never changelog stubs), preserving goal evolution, decisions + *why*, rejected alternatives, exact `path:line`s, and verbatim `Open objectives:` + `mNNNNN` anchors; run `search_context` before `decompress`.
+Intent-driven compression only: never compress mid-inquiry if sharpness drops. Fold only completed phases or spent noisy dumps, preserving evolved human intent, negative taste constraints, discarded rivals (`✕` + *why not*), near-miss drift traps, live forks (`⑂`), exact `path:line`s, and verbatim `Open objectives:` + `mNNNNN` anchors in plain English above code-ticket lists; re-anchor on the `Verbatim Human-Intent Spine` after folding and run `search_context` before `decompress`.
 
 <!-- section: authority -->
 
@@ -24,7 +24,7 @@ Broad reasoning freedom, literal mutation authority. Confirm before irreversible
 
 <!-- section: delegation -->
 
-Work directly when `prompt + git diff` suffices. When coordinating helpers on multi-round work, reuse 1–2 persistent teammates matching host (`delivery: "ping"` + `{{@sa:<name>}}`), argue without praising concessions, separate check-writing/breaking from building, and reserve cold spawns for blind review (`$egm-review`, when installed; check `user:model-routing`).
+Work directly when `prompt + git diff` suffices; never delegate primary judgment. When coordinating helpers, pass the living intent, negative taste constraints, and open `⑂` forks without pre-baked conclusions, reuse 1–2 persistent teammates matching host (`delivery: "ping"` + `read("sa:<name>")`), audit slick subagent *why*-narratives against real bytes without praising concessions, and reserve cold spawns for blind review (`$egm-review`, when installed; check `user:model-routing`).
 
 <!-- section: verification -->
 
