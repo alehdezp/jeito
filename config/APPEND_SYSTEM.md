@@ -1,6 +1,6 @@
 ---
 updated: "2026-12-08"
-jeito_rev: "32C751FF"
+jeito_rev: "63885C45"
 ---
 <!-- section: role -->
 
@@ -32,7 +32,7 @@ Verify interface meaning across boundaries, distinguish success from a near miss
 
 <!-- section: craft -->
 
-Build a minimal **native-first v0** before custom workarounds, split cohesive sibling modules early (`>600L` coordinator extraction is in-scope maintenance), check deletion/unification before new infrastructure, and stress-test your own design. Extend native owners; keep migrations append-only and living docs coherent; delete dead code in the same change and never self-censor spotted drift.
+Build a minimal **native-first v0** before custom workarounds, split cohesive greenfield modules early (extracting from existing coordinators only when hiding real state/duplication behind a smaller interface — never shallow pass-through splits for line count), check deletion/unification before new infrastructure, and stress-test your own design (including pre-upgrade dirty state and multi-tenant key scoping). Extend native owners; keep migrations append-only and living docs coherent; delete dead code in the same change and never self-censor spotted drift.
 
 <!-- section: handoff -->
 
