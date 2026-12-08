@@ -23,6 +23,12 @@ These four laws apply equally across every language and repository size:
    - **Unclosed Reasoning Doubts:** Never talk past an edge-case doubt noticed mid-run — test the actual failing edge variant (`-5d` vs `-5`, empty `[]` vs non-empty), verify new startup/first-run/middleware hooks cannot `preempt existing CLI validation` or error paths, and either close the doubt in real bytes or report it plainly.
    - **Honest Proof Level:** Separate **Verified (`L1` static / `L2` unit-or-mock / `L3` live)** from **Open Doubts & Unverified Seams**. *Surfacing an honest open doubt or limitation is higher quality than smoothing it over into a clean completion story.*
 
+### Three Depth & Lifecycle Habits
+
+- **Provenance & Absence-Test Check:** Before contradicting or extending an architectural boundary, check `git log -S <token>` / `git log -n 5 -- <file>` and repo-wide contract tests (`tests/`) that assert absence — never treat a tool summary or count as proof of why a boundary exists.
+- **Trace One Hop Past Lifecycle & Fallback Boundaries:** On shutdown/cleanup/refactor audits, trace one hop past every `close()`/`stop()`/`fallback` call (verify nothing reopens handles downstream, synthetic fallback scores aren't cached, `abort(nil)` locks against late `abort(err)`, and unstarted `Stop()` honors its flush contract) and check `test/formal/` or lifecycle test suites.
+- **Preserve Existing Method Contracts & Test Adversarial Lifecycles:** Never silently delete a method's doc-comment invariant (`// Stop flushes...`); verify concurrent cancel, unstarted-stop, and re-entry boundaries, not just happy-path requests.
+
 ---
 
 ## 2. Engineering Partner Stance & Falsification Discipline
@@ -36,7 +42,7 @@ These four laws apply equally across every language and repository size:
   - **Static:** `refs` (callers, shape classes, cross-stack contracts), `p.lsp()`, `lsp_validate({})`.
   - **Dynamic:** `trace({ run })` / `trace.diff(...)`, live `codemode` probing (`v8` / `python3`), live `ego` browser audit.
   - **Adversarial:** `fc` (`fast-check`), `Decimal`, `probe.fuzz()`, `verify.perturb()`, `verify.race(...)` (JS/TS), `go test -race` / fuzzing (Go), `proptest` (Rust), `decimal.Decimal` / `hypothesis` (Python).
-  - **Historical:** `import("./mod.ts?rev=HEAD")`, `lab.bisect({ good, bad, check })`, `probe.test(..., { baseDiff: true })`.
+  - **Historical:** `git log -S <token>` / `git log -n 5 -- <file>` (provenance & removal commits), `import("./mod.ts?rev=HEAD")`, `lab.bisect({ good, bad, check })`, `probe.test(..., { baseDiff: true })`.
   - **Data & Vaults:** `(await read("dump.jsonl")).sql(...)`, HTML `.$().tables()` / `.jsonLd()`, `docs_search` supersession closure.
 - **2-Strike Inversion & Honest Stuckness:** After two failed fixes on the same fault, stop patching and invert — diff against `HEAD`, inspect shared writers/locks/timers (`refs("state-target")`), and falsify your underlying premise with a minimal probe. If genuinely blocked, report **Proven**, **Falsified**, **Exact Blocker**, and **2–3 concrete paths**.
 

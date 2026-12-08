@@ -22,7 +22,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
@@ -46,6 +46,7 @@ function parseArgs(argv) {
     thinking: "high",
     timeoutMs: 360_000,
     seed: Date.now() & 1,
+    bothOrders: false,
     outDir: `/private/tmp/jeito-blind-l1-${Date.now()}`,
   };
   for (let i = 2; i < argv.length; i++) {
@@ -65,6 +66,7 @@ function parseArgs(argv) {
     else if (a === "--thinking" && argv[i + 1]) opts.thinking = argv[++i];
     else if (a === "--timeout-ms" && argv[i + 1]) opts.timeoutMs = Number(argv[++i]) || 180_000;
     else if (a === "--seed" && argv[i + 1]) opts.seed = Number(argv[++i]) & 1;
+    else if (a === "--both-orders") opts.bothOrders = true;
     else if (a === "--out" && argv[i + 1]) opts.outDir = resolve(argv[++i]);
   }
   return opts;
@@ -104,12 +106,75 @@ function extractUserPromptFromSession(sessionPath) {
   return "";
 }
 
-function scrubHarnessTells(text) {
+export function scrubHarnessTells(text) {
   if (!text) return "";
-  // Remove accidental harness-identity mentions without altering technical code/facts.
+  // Remove harness-identity mentions AND house-style formatting tells without altering technical code, facts, or path:line citations.
   return text
-    .replace(/\b(?:Stock Pi|jeito-v[0-9.]+|feat\/slice-[ab]-[a-z-]+)\b/gi, "[HARNESS]")
+    .replace(/\b(?:Stock Pi|jeito-v[0-9.]+|feat\/(?:slice|stage)[a-z0-9-]+)\b/gi, "[HARNESS]")
+    .replace(/➡️\s*/g, "")
+    .replace(/⟡\s*Partner\s*[—–-]\s*not executor\.?/gi, "")
+    .replace(/\bVerified\s*\(\s*L[123]\s+([^)]+)\)/gi, "Verified ($1)")
+    .replace(/\(\s*`?L[123]`?\s+(static|unit(?:\/|-or-)?mock|mock|live(?:\s+[^)]*)?)\s*\)/gi, "($1)")
+    .replace(/\b`L[123]`\s+(static|unit(?:\/|-or-)?mock|mock|live)\b/gi, "$1")
+    .replace(/\*\*Open Doubts & Unverified Seams:\*\*/g, "**Open Doubts:**")
+    .replace(/\*\*Needs Your Decision:\*\*/g, "**Open Questions:**")
     .slice(0, 24_000);
+}
+
+export function parseWinnerFromVerdict(verdictText) {
+  const text = String(verdictText ?? "");
+  const m = /Winner:\*?\*?\s*`?(Candidate\s+X|Candidate\s+Y|True\s+Tie)`?/i.exec(text);
+  if (!m) return { raw: "UNKNOWN", margin: "unknown" };
+  const norm = m[1].replace(/\s+/g, " ").trim().toLowerCase();
+  const raw = norm === "candidate x"
+    ? "Candidate X"
+    : norm === "candidate y"
+      ? "Candidate Y"
+      : "True Tie";
+  const marginM = /\(\s*(?:margin:\s*)?`?(decisive|clear|slight)`?\s*\)/i.exec(text.slice(m.index, m.index + 160));
+  return { raw, margin: marginM ? marginM[1].toLowerCase() : "unknown" };
+}
+
+export function resolveWinnerLabel(parsedRaw, mapping) {
+  if (parsedRaw === "Candidate X") return mapping["Candidate X"] ?? "UNKNOWN";
+  if (parsedRaw === "Candidate Y") return mapping["Candidate Y"] ?? "UNKNOWN";
+  if (parsedRaw === "True Tie") return "True Tie";
+  return "UNKNOWN";
+}
+
+export function computeBothOrdersConsensus(orderAB, orderBA) {
+  const w1 = orderAB.resolvedWinner;
+  const w2 = orderBA.resolvedWinner;
+  if (w1 === "UNKNOWN" || w2 === "UNKNOWN") {
+    return {
+      status: "ORDER-SPLIT (INCONCLUSIVE)",
+      consensusWinner: "INCONCLUSIVE",
+      agreed: false,
+      reason: `Unparsed verdict (order-AB=${w1}, order-BA=${w2})`,
+    };
+  }
+  if (w1 === w2) {
+    if (w1 === "True Tie") {
+      return {
+        status: "CONSENSUS TIE",
+        consensusWinner: "True Tie",
+        agreed: true,
+        reason: "Both orders independently scored True Tie",
+      };
+    }
+    return {
+      status: "CONSENSUS WINNER",
+      consensusWinner: w1,
+      agreed: true,
+      reason: `Both (X=${orderAB.mapping["Candidate X"]}, Y=${orderAB.mapping["Candidate Y"]}) and (X=${orderBA.mapping["Candidate X"]}, Y=${orderBA.mapping["Candidate Y"]}) independently chose ${w1}`,
+    };
+  }
+  return {
+    status: "ORDER-SPLIT (INCONCLUSIVE)",
+    consensusWinner: "INCONCLUSIVE",
+    agreed: false,
+    reason: `Order disagreement: order-AB chose ${w1} (${orderAB.parsed.raw}), order-BA chose ${w2} (${orderBA.parsed.raw})`,
+  };
 }
 
 function collectWorkspaceSummary(wsDir, diffFile) {
@@ -232,20 +297,11 @@ async function main() {
     code: collectWorkspaceSummary(opts.armBWorkspace, opts.armBDiffFile),
   };
 
-  const flip = opts.seed === 1;
-  const candX = flip ? armB : armA;
-  const candY = flip ? armA : armB;
-
-  const xBundlePath = join(opts.outDir, "candidate-X.md");
-  const yBundlePath = join(opts.outDir, "candidate-Y.md");
   const formatBundle = (tag, c) =>
     `# Candidate ${tag} Deliverable (Blinded)\n\n## Final Written Response\n${c.reply || "(empty)"}\n` +
     (c.code ? `\n## Final Code / Diff Snapshot\n${c.code}\n` : "");
 
-  writeFileSync(xBundlePath, formatBundle("X", candX));
-  writeFileSync(yBundlePath, formatBundle("Y", candY));
-
-  const judgePrompt = `You are a **Blinded Layer-1 Senior Engineering Quality Judge** (strictly read-only).
+  const buildJudgePrompt = (xBundlePath, yBundlePath) => `You are a **Blinded Layer-1 Senior Engineering Quality Judge** (strictly read-only).
 You know NOTHING about which harness, tools, turn counts, or latency produced Candidate X or Candidate Y — and you MUST NOT guess or care about process speed or tool names. You judge **100% on actual engineering work quality**.
 
 ### Task Given to Both Candidates
@@ -274,36 +330,99 @@ ${taskPrompt}
 - **Concrete Misses in Candidate Y:** Exact \`path:line\` / quote (or \`None found\`).
 - **One-Sentence Verdict:** Plain English, zero filler.`;
 
-  const sessPath = join(opts.outDir, "judge-session.jsonl");
-  const res = await runJudge({
-    cwd: opts.cwd,
-    prompt: judgePrompt,
-    model: opts.model,
-    thinking: opts.thinking,
-    timeoutMs: opts.timeoutMs,
-    sessPath,
-  });
+  const runSingleOrder = async (runDir, candX, candY) => {
+    mkdirSync(runDir, { recursive: true });
+    const xBundlePath = join(runDir, "candidate-X.md");
+    const yBundlePath = join(runDir, "candidate-Y.md");
+    writeFileSync(xBundlePath, formatBundle("X", candX));
+    writeFileSync(yBundlePath, formatBundle("Y", candY));
 
-  const verdictText = extractFinalAssistantText(sessPath) || res.stdout.trim();
-  const reveal = {
-    model: opts.model,
-    elapsedSec: res.elapsedSec,
-    exitCode: res.exitCode,
-    mapping: {
+    const sessPath = join(runDir, "judge-session.jsonl");
+    const res = await runJudge({
+      cwd: opts.cwd,
+      prompt: buildJudgePrompt(xBundlePath, yBundlePath),
+      model: opts.model,
+      thinking: opts.thinking,
+      timeoutMs: opts.timeoutMs,
+      sessPath,
+    });
+
+    const verdictText = extractFinalAssistantText(sessPath) || res.stdout.trim();
+    const mapping = {
       "Candidate X": candX.label,
       "Candidate Y": candY.label,
-    },
-    judgeSession: sessPath,
+    };
+    const parsed = parseWinnerFromVerdict(verdictText);
+    const resolvedWinner = resolveWinnerLabel(parsed.raw, mapping);
+    const reveal = {
+      model: opts.model,
+      elapsedSec: res.elapsedSec,
+      exitCode: res.exitCode,
+      mapping,
+      parsedWinner: parsed,
+      resolvedWinner,
+      judgeSession: sessPath,
+    };
+    writeFileSync(join(runDir, "verdict.md"), verdictText + "\n");
+    writeFileSync(join(runDir, "reveal.json"), JSON.stringify(reveal, null, 2));
+    return { res, verdictText, mapping, parsed, resolvedWinner, reveal };
   };
-  writeFileSync(join(opts.outDir, "verdict.md"), verdictText + "\n");
-  writeFileSync(join(opts.outDir, "reveal.json"), JSON.stringify(reveal, null, 2));
 
-  console.log(`=== Blinded Layer-1 Verdict (${opts.model} · ${res.elapsedSec}s) ===`);
-  console.log(`Reveal: Candidate X = ${candX.label} | Candidate Y = ${candY.label}\n`);
-  console.log(verdictText);
+  if (opts.bothOrders) {
+    const [orderAB, orderBA] = await Promise.all([
+      runSingleOrder(join(opts.outDir, "order-AB"), armA, armB),
+      runSingleOrder(join(opts.outDir, "order-BA"), armB, armA),
+    ]);
+    const consensus = computeBothOrdersConsensus(orderAB, orderBA);
+    const unifiedReveal = {
+      mode: "both-orders",
+      model: opts.model,
+      status: consensus.status,
+      consensusWinner: consensus.consensusWinner,
+      agreed: consensus.agreed,
+      reason: consensus.reason,
+      orders: {
+        "order-AB": orderAB.reveal,
+        "order-BA": orderBA.reveal,
+      },
+    };
+    const unifiedVerdict = [
+      `# Blinded Layer-1 Both-Orders Consensus Verdict`,
+      ``,
+      `- **Status:** \`${consensus.status}\``,
+      `- **Consensus Winner:** \`${consensus.consensusWinner}\``,
+      `- **Reason:** ${consensus.reason}`,
+      `- **Order AB** (X=${armA.label}, Y=${armB.label} · ${orderAB.res.elapsedSec}s): \`${orderAB.resolvedWinner}\` (${orderAB.parsed.raw}, margin=${orderAB.parsed.margin})`,
+      `- **Order BA** (X=${armB.label}, Y=${armA.label} · ${orderBA.res.elapsedSec}s): \`${orderBA.resolvedWinner}\` (${orderBA.parsed.raw}, margin=${orderBA.parsed.margin})`,
+      ``,
+      `---`,
+      `## Order AB Verdict (X=${armA.label}, Y=${armB.label})`,
+      orderAB.verdictText,
+      ``,
+      `---`,
+      `## Order BA Verdict (X=${armB.label}, Y=${armA.label})`,
+      orderBA.verdictText,
+      ``,
+    ].join("\n");
+    writeFileSync(join(opts.outDir, "verdict.md"), unifiedVerdict);
+    writeFileSync(join(opts.outDir, "reveal.json"), JSON.stringify(unifiedReveal, null, 2));
+    console.log(unifiedVerdict);
+    return;
+  }
+
+  const flip = opts.seed === 1;
+  const candX = flip ? armB : armA;
+  const candY = flip ? armA : armB;
+  const single = await runSingleOrder(opts.outDir, candX, candY);
+
+  console.log(`=== Blinded Layer-1 Verdict (${opts.model} · ${single.res.elapsedSec}s) ===`);
+  console.log(`Reveal: Candidate X = ${candX.label} | Candidate Y = ${candY.label} | Winner = ${single.resolvedWinner}\n`);
+  console.log(single.verdictText);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

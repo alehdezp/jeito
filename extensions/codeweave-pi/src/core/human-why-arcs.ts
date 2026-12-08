@@ -145,7 +145,9 @@ const FOUNDER_TASTE_MAX_CHARS = 960; // <= 250 tokens
 const DECAY_CODE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go"]);
 
 const NOISE_COMMIT_SUBJECT_RE = /^(?:chore|style|lint|wip|fmt|format|bump|ci|build|deps)(?:\([^)]*\))?[!:]?\s|^merge\s+(?:branch|pull request|remote-tracking)\b/i;
-const RATIONALE_SIGNAL_RE = /\b(?:why|because|constraint|invariant|revert(?:ed|s|ing)?|workaround|must(?:\s+not)?|never|avoid|prevent(?:s|ed|ing)?|regression|root cause|trade-?off|decision|intentional(?:ly)?|do not|reason|per\s+(?:adr|rfc|spec|policy)|adr[-\s#]?\d+|rfc[-\s#]?\d+|policy|contract|compliance|rounding|deterministic|idempotent|atomic|instead\s+of|rather\s+than|require[sd]?|enforce[sd]?|guarantee[sd]?|preserv(?:e|es|ed|ing))\b|#[0-9]{2,7}\b|CVE-\d{4}-\d{4,7}/i;
+const REMOVAL_BAN_SIGNAL_RE = /\b(?:kill(?:ed|s|ing)?|ban(?:ned|s|ning)?|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|sigbus|segfault|sigsegv|revert(?:ed|s|ing)?|remov(?:e|es|ed|ing)|eliminat(?:e|es|ed|ing)|prevent(?:s|ed|ing)?)\b/i;
+const RATIONALE_SIGNAL_RE = /\b(?:why|because|constraint|invariant|kill(?:ed|s|ing)?|ban(?:ned|s|ning)?|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|sigbus|segfault|sigsegv|revert(?:ed|s|ing)?|remov(?:e|es|ed|ing)|eliminat(?:e|es|ed|ing)|workaround|must(?:\s+not)?|never|avoid|prevent(?:s|ed|ing)?|regression|root cause|trade-?off|decision|intentional(?:ly)?|do not|reason|per\s+(?:adr|rfc|spec|policy)|adr[-\s#]?\d+|rfc[-\s#]?\d+|policy|contract|compliance|rounding|deterministic|idempotent|atomic|instead\s+of|rather\s+than|require[sd]?|enforce[sd]?|guarantee[sd]?|preserv(?:e|es|ed|ing))\b|#[0-9]{2,7}\b|CVE-\d{4}-\d{4,7}/i;
+const GIT_INGEST_VERSION = "2";
 const FORBIDDEN_ECHO_CHAMBER_RE = /<(?:subagent_report|subagent_result|subagent_task|system-reminder|project_context|addendum|available_skills)|📦\s*\[ACP\]|TASK AS OF THIS BLOCK:|Open objectives:|\[(?:steered|guidepin|auto-steer|completion-claim-gate|stall-watchdog-retry|2-strike-invert)\]|\[stall-guard|thinking-spiral breaker|^(?:Act as the\b|You are `[^`]+`\s*(?:\(|(?:executing|closing|auditing|reviewing)\b))/i;
 const LOW_SIGNAL_USER_RE = /^(?:ok|okay|yes|yep|yeah|no|nope|sure|continue|go|go ahead|lgtm|thanks|thank you|looks good|do it|proceed|ship it|approved|done)[.!?\s]*$/i;
 const TACTICAL_SHIM_TOKEN_RE = /\b(?:until\s+pr|for\s+now|temporar(?:y|ily)|shim|migration|redesign|sprint|phase\s+\d|do\s+x\s+before|next\s+pr|workaround\s+for\s+today|legacy\s+modal|keep\s+old|branch\s+only|this\s+pr|this\s+ticket|right\s+now|today\s+only|after\s+merge)\b/i;
@@ -551,7 +553,7 @@ function setMeta(db: DatabaseSync, key: string, value: string): void {
 function ingestGitCommitRationales(db: DatabaseSync, repoRoot: string, headOid?: string): number {
   const currentHead = headOid ?? getHeadOid(repoRoot);
   if (!currentHead) return 0;
-  if (getMeta(db, "last_git_head") === currentHead) return 0;
+  if (getMeta(db, "last_git_head") === currentHead && getMeta(db, "git_ingest_version") === GIT_INGEST_VERSION) return 0;
 
   let rawLog = "";
   try {
@@ -587,9 +589,11 @@ function ingestGitCommitRationales(db: DatabaseSync, repoRoot: string, headOid?:
     if (!/^[0-9a-f]{7,40}$/i.test(sha)) continue;
     const bodyHasSignal = RATIONALE_SIGNAL_RE.test(bodyRaw);
     const subjectHasSignal = RATIONALE_SIGNAL_RE.test(subject);
-    const isSubstantiveCommit = /^(?:feat|fix|refactor|perf|security|revert)(?:\([^)]*\))?!?:\s+.{12,}/i.test(subject);
-    if (NOISE_COMMIT_SUBJECT_RE.test(subject) && !bodyHasSignal) continue;
-    if (!bodyHasSignal && !subjectHasSignal && !isSubstantiveCommit) continue;
+    const isRemovalOrCrashCommit = REMOVAL_BAN_SIGNAL_RE.test(subject) || REMOVAL_BAN_SIGNAL_RE.test(bodyRaw);
+    const isSubstantiveCommit = /^(?:feat|fix|refactor|perf|security|revert|seal)(?:\([^)]*\))?!?:\s+.{12,}/i.test(subject)
+      && (bodyHasSignal || subjectHasSignal || isRemovalOrCrashCommit);
+    if (NOISE_COMMIT_SUBJECT_RE.test(subject) && !bodyHasSignal && !isRemovalOrCrashCommit) continue;
+    if (!bodyHasSignal && !subjectHasSignal && !isRemovalOrCrashCommit && !isSubstantiveCommit) continue;
 
     // Extract rationale paragraphs
     const rationaleParas = bodyRaw
@@ -625,6 +629,7 @@ function ingestGitCommitRationales(db: DatabaseSync, repoRoot: string, headOid?:
   }
 
   setMeta(db, "last_git_head", currentHead);
+  setMeta(db, "git_ingest_version", GIT_INGEST_VERSION);
   return inserted;
 }
 
@@ -1601,7 +1606,7 @@ export function queryHumanWhyArcs(options: QueryHumanWhyArcsOptions): QueryHuman
     // Also include direct file/symbol matches so exact targets always get scored
     if (targetRel || targetSymbol) {
       const recentRows = db.prepare(`
-        SELECT *, 0.0 AS bm25_rank FROM why_arcs ORDER BY id DESC LIMIT 100
+        SELECT *, 0.0 AS bm25_rank FROM why_arcs ORDER BY id DESC LIMIT 250
       `).all() as unknown as RawRow[];
       for (const r of recentRows) {
         if (candidateMap.has(r.id)) continue;
@@ -1651,7 +1656,7 @@ export function queryHumanWhyArcs(options: QueryHumanWhyArcsOptions): QueryHuman
         return null;
       }
     };
-    const isArcSymbolDecayed = (arcFiles: string[], arcSymbols: string[]): boolean => {
+    const isArcSymbolDecayed = (arcFiles: string[], arcSymbols: string[], preserveRemovedSymbol: boolean): boolean => {
       if (arcFiles.length === 0 || arcSymbols.length === 0) return false;
       const codeFiles = arcFiles.filter(f => DECAY_CODE_EXTS.has(extname(f).toLowerCase()));
       if (codeFiles.length === 0) return false;
@@ -1664,6 +1669,8 @@ export function queryHumanWhyArcs(options: QueryHumanWhyArcsOptions): QueryHuman
         const txt = readCodeFileCached(rel);
         if (txt === null) continue;
         anyFileExists = true;
+        // Removal/ban/revert commits intentionally remove the anchored symbol from the file — do not decay them while the file still exists!
+        if (preserveRemovedSymbol) return false;
         for (const sym of arcSymbols) {
           const esc = sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           if (new RegExp(`\\b${esc}\\b`).test(txt)) return false;
@@ -1699,17 +1706,31 @@ export function queryHumanWhyArcs(options: QueryHumanWhyArcsOptions): QueryHuman
 
       const files = parseJsonStringArray(row.files_json);
       const symbols = parseJsonStringArray(row.symbols_json);
-      if (isArcSymbolDecayed(files, symbols)) {
+      const combinedArcText = `${row.summary}\n${row.body}`;
+      const isCommitRationale = row.source_kind === "commit_rationale";
+      const hasRemovalBanSignal = REMOVAL_BAN_SIGNAL_RE.test(combinedArcText);
+      const hasGenuineRationale = hasRemovalBanSignal || RATIONALE_SIGNAL_RE.test(combinedArcText);
+      // Omit unrelated commits that carry zero genuine rationale signal instead of printing pretend history coverage.
+      if (isCommitRationale && !hasGenuineRationale) continue;
+      if (isArcSymbolDecayed(files, symbols, isCommitRationale && hasRemovalBanSignal)) {
         decayedSymbolCount++;
         continue;
       }
       const exactFileMatch = matchesTargetFile(files, targetRel);
       const exactSymbolMatch = matchesTargetSymbol({ symbols, body: row.body, summary: row.summary }, targetSymbol);
 
+      // For bare file lookups (no symbol or free-text query), never emit commits that did not touch this file.
+      if (targetRel && !queryText && !targetSymbol && !exactFileMatch) {
+        continue;
+      }
+
       // Compute final score combining FTS5 BM25 + exact file/symbol match bonus
       let score = bm25Score;
       if (exactFileMatch) score += 1.4;
       if (exactSymbolMatch) score += 1.8;
+      if (exactFileMatch && isCommitRationale && hasRemovalBanSignal) {
+        score += 2.2;
+      }
       if (queryTokens.length > 0) {
         const haystack = `${row.summary} ${row.body} ${files.join(" ")} ${symbols.join(" ")}`.toLowerCase();
         let matched = 0;
