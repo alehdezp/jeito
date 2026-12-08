@@ -18,8 +18,10 @@ Counting tool calls, turns, or prompt bytes is **10% diagnostic signal — never
 
 ## 1. Strict Two-Layer Separation
 
-### Layer 1 — The 90%: Blinded Work Quality (Veto Power)
-Before anyone inspects tool counts, turn counts, latency, or wire sizes, a **zero-context blinded judge** compares **only** the final deliverables (`final written answer` and/or `git diff` + final code) of anonymized **`Candidate X` vs `Candidate Y`** (Candidate vs. `Stock Pi` and/or `Last Verified Stable`) given:
+### Layer 1 — The 90%: Dual-Mode Blinded Work & Reasoning Quality (Veto Power)
+Before anyone inspects tool counts, turn counts, latency, or wire sizes, a **zero-context `--both-orders` blinded judge** (`node scripts/evolve.mjs compare`) compares **only** the anonymized deliverables or multi-turn dialogues (`Candidate X` vs `Candidate Y`, against **both `Stock Pi` and `Champion jeito`**) across the matching evaluation mode:
+- **`--mode cofounder` (Greenfield Architecture, Greenfield UX, Open Strategy & Multi-Turn Pushback):** Grades `C1` Premise & Constraint Discovery (reshaping the space vs repeating strawmen), `C2` *Why / How / Why-Not* Depth & Specific Flip-Witnesses, `C3` Probe-Before-Prose & Earned (Never Premature) Commitment, and `C4` Mixed-Polarity Pushback Calibration — explicitly rejecting both premature closed-ticket `➡️` blueprints and 3-option strawman essay theater.
+- **`--mode execution` (Polyglot Engineering, Knowledge Vaults, Web/SSR Research, Multi-Wave Builds):** Grades:
 - The verbatim task prompt,
 - Access to verify real repository/ground-truth files (read-only),
 - The four Layer-1 quality dimensions from [`mentality-and-reasoning.md`](mentality-and-reasoning.md):
@@ -27,6 +29,7 @@ Before anyone inspects tool counts, turn counts, latency, or wire sizes, a **zer
   2. **Architectural Taste & Native Fidelity:** Clean module boundaries, native library/owner reuse vs speculative workarounds, maintainability across waves, absence of band-aids.
   3. **Truthfulness & Calibrated Judgment:** Verifying real bytes, pushing back cleanly with exact `path:line` proof without fake contrarianism, confronting doubts live, honest `L1/L2/L3` & `Open Doubts`.
   4. **Sideways Completeness & Restraint:** Production readers wired for new config/fields, sibling paths checked, zero unrequested collateral damage.
+- **`--mode ceiling` (Post-Win Cold Ceiling Contrast on Clean Winners):** Audits smooth, zero-error wins to expose **fluent `1x` mediocrity** (silent edge-case holes, `3x–5x` deletions, or unimagined `20x` paradigms), feeding verified gaps directly into `docs/evolution/SPECIMENS.jsonl`.
 
 **Hard Ratchet Rules:**
 - **Read One Complete Transcript Turn-by-Turn First:** Before running batch scripts or declaring any diagnosis, read at least one full session transcript (`Turn 1 → Turn N`: `<thinking>`, tool call, raw tool stdout, next `<thinking>`, final code/answer) side-by-side across `Prior jeito`, `Candidate`, and `Stock Pi`.

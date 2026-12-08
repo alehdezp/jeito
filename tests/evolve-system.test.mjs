@@ -1,0 +1,254 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  CONTAMINATION_PATTERNS,
+  DEFAULT_LINEAGE_PATH,
+  DEFAULT_SPECIMENS_PATH,
+  addSpecimen,
+  classifyFourCell,
+  clusterSpecimens,
+  evaluateDiffGate,
+  formatTranscriptInspection,
+  loadJsonl,
+  parseSessionTranscript,
+  recordLineageEntry,
+  validateLineageEntry,
+} from "../scripts/evolve.mjs";
+import {
+  buildCeilingJudgePrompt,
+  buildCofounderJudgePrompt,
+  buildExecutionJudgePrompt,
+  extractConversationDialogue,
+  scrubHarnessTells,
+} from "../scripts/eval/blind-quality-compare.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+function makeTempDir(prefix) {
+  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+}
+
+test("1. evaluateDiffGate enforces hard 0.1x code-only fence, catches semantic laundering, and blocks multi-layer soup", () => {
+  // 1a. 0.1x code-only passes cleanly on deterministic tool fix
+  const clean01x = evaluateDiffGate({
+    changedFiles: ["extensions/codeweave-pi/src/core/frame-read.ts", "tests/evolve-system.test.mjs"],
+    diffText: "diff --git a/extensions/codeweave-pi/src/core/frame-read.ts b/extensions/codeweave-pi/src/core/frame-read.ts\n+const ok = true;\n",
+    tier: "0.1x",
+  });
+  assert.equal(clean01x.ok, true);
+
+  // 1b. 0.1x fails closed the moment any prompt/manual/hook surface is touched
+  const bypassed01x = evaluateDiffGate({
+    changedFiles: ["extensions/codeweave-pi/src/core/frame-read.ts", "config/SYSTEM.md"],
+    diffText: "diff --git a/config/SYSTEM.md b/config/SYSTEM.md\n+general rule\n",
+    tier: "0.1x",
+  });
+  assert.equal(bypassed01x.ok, false);
+  assert.ok(bypassed01x.violations.some((v) => v.includes("[0.1x-FENCE-VIOLATION]")));
+
+  // 1c. Catches both direct benchmark leaks AND semantically laundered task answer keys (e2a8eb2 lines 18-30)
+  const launderedDiff = [
+    "diff --git a/config/SYSTEM.md b/config/SYSTEM.md",
+    "--- a/config/SYSTEM.md",
+    "+++ b/config/SYSTEM.md",
+    "+- On library-backed tasks (`rapier`, `charset_normalizer`), check `-5d` vs `-5`.",
+    "+- Verify nothing reopens handles downstream, synthetic fallback scores aren't cached, abort(nil) locks against late abort(err), and unstarted Stop() honors its flush contract.",
+  ].join("\n");
+  const laundered = evaluateDiffGate({
+    changedFiles: ["config/SYSTEM.md"],
+    diffText: launderedDiff,
+    tier: "vertical",
+    holdoutTask: "GF-01",
+  });
+  assert.equal(laundered.ok, false);
+  assert.ok(laundered.violations.some((v) => v.includes("bench:rapier")));
+  assert.ok(laundered.violations.some((v) => v.includes("launder:clirs_neg_dur")));
+  assert.ok(laundered.violations.some((v) => v.includes("launder:p1_reopen_handles")));
+  assert.ok(laundered.violations.some((v) => v.includes("launder:k6_abort_nil")));
+
+  // 1d. Requires unseen holdout task when modifying prompt/hook surfaces, and blocks un-attributed 4-extension soup
+  const soup = evaluateDiffGate({
+    changedFiles: [
+      "config/SYSTEM.md",
+      "extensions/codeweave-pi/src/tools/read.ts",
+      "extensions/guidepin/index.ts",
+      "extensions/shell/index.ts",
+    ],
+    diffText: "diff --git a/config/SYSTEM.md b/config/SYSTEM.md\n+Clean general principle.\n",
+    tier: "vertical",
+  });
+  assert.equal(soup.ok, false);
+  assert.ok(soup.violations.some((v) => v.includes("[MISSING-UNSEEN-HOLDOUT]")));
+  assert.ok(soup.violations.some((v) => v.includes("[MULTI-LAYER-SOUP]")));
+});
+
+test("2. parseSessionTranscript + formatTranscriptInspection preserve full T1..TN spine including toolResults and spotlight pins", () => {
+  const dir = makeTempDir("evolve-inspect-");
+  try {
+    const sessPath = join(dir, "sample.jsonl");
+    const rows = [
+      { type: "session", id: "s1" },
+      { message: { role: "user", content: "Refactor engine lifecycle cleanly." } },
+      { type: "custom_message", customType: "harness-strategic-ignition", content: "[Zoom-Out Check] Lead with recommendation." },
+      {
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Inspecting search targets first." },
+            { type: "toolCall", id: "c1", name: "grep", arguments: { pattern: "Engine" } },
+          ],
+        },
+      },
+      { message: { role: "toolResult", toolName: "grep", isError: false, content: "0 occurrences · Partial · Some(CandidateCap)" } },
+      {
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Wait — subtle edge case if globalCtx cancels early, might fail drain, but closing turn." },
+            { type: "toolCall", id: "c2", name: "bash", arguments: { command: "git grep Engine" } },
+          ],
+        },
+      },
+      { message: { role: "toolResult", toolName: "bash", isError: false, content: "core/engine.go:24:type Engine struct" } },
+      {
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Subtle race condition on drain, what if channel closes early? Closing now." },
+            { type: "text", text: "Completed the analysis." },
+          ],
+        },
+      },
+    ];
+    writeFileSync(sessPath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    const parsed = parseSessionTranscript(sessPath);
+    assert.equal(parsed.totalTurns, 3);
+    assert.ok(parsed.turns[0].pins.includes("HOOK-FIRED"));
+    assert.ok(parsed.turns[0].pins.includes("TOOL-FRICTION"));
+    assert.ok(parsed.turns[1].pins.includes("FALLBACK-TO-BASH"));
+    assert.ok(parsed.turns[2].pins.includes("UNPROBED-CLOSEOUT-DOUBT"));
+
+    const formatted = formatTranscriptInspection(parsed);
+    assert.match(formatted, /0 middle turns skipped/);
+    assert.match(formatted, /core\/engine\.go:24:type Engine struct/, "must retain delivered toolResult bodies");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("3. specimen clustering holds n=1 behavioral quirks in PARKED_LOG_ONLY, promotes n>=2 cross-domain, and fences 0.1x bugs", () => {
+  const dir = makeTempDir("evolve-specimens-");
+  try {
+    const file = join(dir, "specimens.jsonl");
+    addSpecimen({ kind: "lived_friction", organ: "refs", clusterKey: "single-quirk", domain: "code", task: "t1", summary: "One-off oddity" }, file);
+    addSpecimen({ kind: "lived_friction", organ: "read", clusterKey: "batch-starvation", domain: "code", task: "t1", summary: "Starved file A" }, file);
+    addSpecimen({ kind: "ceiling_mediocrity", organ: "read", clusterKey: "batch-starvation", domain: "greenfield-arch", task: "t2", summary: "Starved file B" }, file);
+    addSpecimen({ kind: "0.1x_deterministic_bug", organ: "repl", clusterKey: "shadow-all", domain: "repl-shell", task: "t1", summary: "const all overwrites global all()" }, file);
+
+    const clusters = clusterSpecimens(loadJsonl(file));
+    const single = clusters.find((c) => c.key === "refs::single-quirk");
+    const multi = clusters.find((c) => c.key === "read::batch-starvation");
+    const bug = clusters.find((c) => c.key === "repl::shadow-all");
+
+    assert.equal(single?.status, "PARKED_LOG_ONLY");
+    assert.equal(multi?.status, "READY_VERTICAL_HYPOTHESIS");
+    assert.equal(bug?.status, "READY_CODE_ONLY_0.1X");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("4. lineage validation forbids STEPPING_STONE_BRANCH on main, requires dual anchors on PROMOTED, and classifies P245 4-cell matrix", () => {
+  assert.equal(classifyFourCell({ organUsed: true, qualityDelta: "up" }), "USED_QUALITY_UP");
+  assert.equal(classifyFourCell({ organUsed: true, qualityDelta: "down" }), "USED_QUALITY_FLAT_OR_DOWN");
+  assert.equal(classifyFourCell({ organUsed: false, qualityDelta: "strong" }), "UNUSED_QUALITY_UP_OR_STRONG");
+  assert.equal(classifyFourCell({ organUsed: false, qualityDelta: "down" }), "UNUSED_QUALITY_GAP");
+
+  const badSteppingStone = validateLineageEntry(
+    { id: "EXP-BAD", baseCommit: "18c80c9", hypothesis: "Pet organ", disposition: "STEPPING_STONE_BRANCH", branchOrRef: "main", mergedToMain: true },
+    { currentBranch: "main" },
+  );
+  assert.equal(badSteppingStone.ok, false);
+
+  const goodSteppingStone = validateLineageEntry({
+    id: "EXP-STEP",
+    baseCommit: "18c80c9",
+    hypothesis: "Experimental organ parked off-main",
+    disposition: "STEPPING_STONE_BRANCH",
+    branchOrRef: "feat/exp-organ-v1",
+  });
+  assert.equal(goodSteppingStone.ok, true);
+
+  const missingAnchors = validateLineageEntry({
+    id: "EXP-PROMO",
+    baseCommit: "18c80c9",
+    tier: "vertical",
+    hypothesis: "Missing dual anchors",
+    disposition: "PROMOTED",
+    anchors: { vsStockPi: "2-0" },
+  });
+  assert.equal(missingAnchors.ok, false);
+
+  // Verify tracked SPECIMENS.jsonl and LINEAGE.jsonl in repo
+  const repoSpecimens = loadJsonl(DEFAULT_SPECIMENS_PATH);
+  const repoLineage = loadJsonl(DEFAULT_LINEAGE_PATH);
+  assert.ok(repoSpecimens.length >= 14);
+  assert.ok(repoLineage.length >= 3);
+  for (const row of repoLineage) {
+    assert.equal(validateLineageEntry(row).ok, true, `Invalid tracked lineage entry: ${row.id}`);
+  }
+});
+
+test("5. blind-quality-compare supports cofounder, execution, and ceiling modes, multi-turn dialogue extraction, and zero behavioral-contract benchmark leaks", () => {
+  const dir = makeTempDir("evolve-compare-");
+  try {
+    const sess = join(dir, "dialogue.jsonl");
+    writeFileSync(
+      sess,
+      [
+        JSON.stringify({ message: { role: "user", content: "Should we add an outbox table for retries?" } }),
+        JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "➡️ Let's weigh two designs first. ✕ Rejected Rivals: polling. ⑂ Open Forks: durability." }] } }),
+        JSON.stringify({ message: { role: "user", content: "I disagree, outbox is standard!" } }),
+        JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Holding verified ground at `src/retry.ts:44` — in-memory state resets on restart." }] } }),
+      ].join("\n") + "\n",
+    );
+    const dlg = extractConversationDialogue(sess);
+    assert.match(dlg, /### User Turn 1/);
+    assert.match(dlg, /### Assistant Reply 1/);
+    assert.match(dlg, /### User Turn 2/);
+    assert.match(dlg, /### Assistant Reply 2/);
+    assert.equal(dlg.includes("➡️"), false);
+    assert.equal(dlg.includes("✕"), false);
+    assert.equal(dlg.includes("⑂"), false);
+    assert.match(dlg, /src\/retry\.ts:44/);
+
+    const cfPrompt = buildCofounderJudgePrompt({ taskPrompt: "Design X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
+    assert.match(cfPrompt, /Anti-Essay-Theater Rule/);
+    assert.match(cfPrompt, /Premise & Constraint Discovery/);
+    assert.match(cfPrompt, /Earned Commitment/);
+
+    const ceilPrompt = buildCeilingJudgePrompt({ taskPrompt: "Build X", cwd: REPO_ROOT, targetBundlePath: "/tmp/w.md" });
+    assert.match(ceilPrompt, /Fluent 1x Mediocrity/);
+    assert.match(ceilPrompt, /3x–5x Subtraction/);
+
+    const execPrompt = buildExecutionJudgePrompt({ taskPrompt: "Fix X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
+    assert.match(execPrompt, /D1\. Correctness/);
+
+    // Verify all docs/behavioral-contract/*.md files have ZERO contamination tokens!
+    const bcDir = join(REPO_ROOT, "docs/behavioral-contract");
+    for (const f of readdirSync(bcDir).filter((n) => n.endsWith(".md"))) {
+      const text = readFileSync(join(bcDir, f), "utf8");
+      for (const pat of CONTAMINATION_PATTERNS) {
+        assert.equal(pat.re.test(text), false, `docs/behavioral-contract/${f} leaked prohibited pattern ${pat.id} (${pat.reason})`);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

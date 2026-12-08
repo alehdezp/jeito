@@ -12,10 +12,9 @@ related: [README.md, mentality-and-reasoning.md, tools-and-handoffs.md, probes.m
 
 # Dynamic Hooks, Situational Redirects & Teaching Salience
 
-Our live Freeze-Frames across Go (`k6`), Rust (`arazu`), and Python (`recli`) established a sharp empirical law:
-- **Passive advice buried inside a 115 KB JS-centric manual or appended to a green tool receipt (`[shape] 7 duplicated blocks`) is ignored ~90% of the time.**
-- **False-positive hooks (`MONEY_SCALING_RE` on `audit.ts` or Rust `* 100.0`) destroy trust and derail closeouts.**
-- **Crisp, exact-boundary runtime hooks (`[completion-claim-gate]`, 4 lines at the exact moment of an unverified claim) stay 100% alive across 50+ turns and permanently improve behavior.**
+Our live Freeze-Frames and revived-driver interviews across Go, Rust, Python, TypeScript, and greenfield architecture sessions established a sharp empirical law:
+- **Heuristic/regex mind-reading hooks (`[Zoom-Out Check]` demanding an immediate recommendation during open exploration, money-scaling regexes firing on Rust physics code, Node ESM hints firing on Python, or command-string gates false-blocking `.venv/bin/python`) hijack recency attention, train banner-blindness, and actively degrade reasoning.**
+- **Only deterministic, zero-false-positive mechanical facts (such as uncommitted virtual `patch()` / unpromoted `@lab` state or explicit syntax/type errors) belong in automatic runtime interruptions — behavioral depth belongs in clean primary tool outputs and dual-posture upfront mastery.**
 
 ---
 
@@ -26,7 +25,7 @@ Every time a hook or recommendation fires in a trace, classify its real behavior
 | Outcome | Definition | Required Action |
 |---|---|---|
 | **`HELPED`** | Agent changed course in response and caught a real bug, extracted a rotting coordinator, verified an unread config key, or avoided a dead end. | Keep and protect with regression tests. |
-| **`IGNORED`** | Hook fired accurately, but agent read right past it with zero behavioral change (e.g., `[shape]` lines on `recli` Waves 1–4). | Fix delivery timing, authority phrasing (e.g., explicit in-scope refactoring permission), or delete passive noise. |
+| **`IGNORED`** | Hook fired accurately, but agent read right past it with zero behavioral change (e.g., passive `[shape]` footers across Waves 1–4). | Fix delivery timing, authority phrasing, or delete passive noise. |
 | **`DERAILED`** | False positive or mis-scoped warning that wasted turns or pulled closeout attention away from real defects (`MONEY_SCALING_RE` on `audit.ts`, Rust `* 100.0`, `[Zoom-Out Check]` on fixed-interface specs). | Immediate bug — tighten predicate strictly or demote/delete. |
 
 ---
@@ -36,7 +35,7 @@ Every time a hook or recommendation fires in a trace, classify its real behavior
 Rather than adding generic reminders, target exact high-leverage behavioral failure boundaries:
 
 1. **Unverified Completion Claim (`[completion-claim-gate]` — Proven `HELPED`):** Fires 1 concise receipt-backed nudge if the agent claims tests/checks passed after a code edit without a clean post-edit run or with unresolved LSP/test failures.
-2. **Coordinator Growth & Duplication Cliff (`[coordinator-cohesion]`):** Fires when a session appends `>=25` net lines into a tracked production file already `>600L` across `>=2` edits (or `>=3` duplicated `>=8L` blocks), explicitly stating that **extracting a cohesive sibling module/helper is in-scope maintenance, never scope creep** (directly addressing `recli` Turn 54).
+2. **Coordinator Growth & Duplication Cliff (`[coordinator-cohesion]`):** Fires only when a session appends `>=25` net lines into a tracked production file already `>600L` across `>=2` edits (or `>=3` duplicated `>=8L` blocks), stating that **extracting a cohesive sibling module/helper is in-scope maintenance, never scope creep**.
 3. **Orphan Added Config / Env Key (`[orphan-config-key]`):** Fires pre-settle if the session added a new `UPPER_SNAKE_CASE` env/config key in compose/env/config files that has `0` production code readers (directly addressing `s5` `QUOTA_ENFORCEMENT_MODE`).
 4. **Repeated Search-Tool Escape (`[tool-escape-redirect]`):** Fires once per session if an agent runs `>=3` consecutive `bash("git grep")` / `bash("rg")` commands — both redirecting to `grep({ patterns, expandTests: true })` / `refs` AND logging the escape as a tool-quality defect for us to investigate.
 5. **Unproven Speculative Workaround (Open Exploration Area):** Explore clean, non-noisy detection when a greenfield library-adapter session writes `>300L` into a single entrypoint before compiling/running a minimal native-library build once.

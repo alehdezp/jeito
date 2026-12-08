@@ -19,7 +19,7 @@ related: [README.md, mentality-and-reasoning.md, hooks-and-teaching.md]
 ## 1. Per-Tool Contracts
 
 ### 1.1 `refs` — Structure, Callers, Coupling & Shared State
-- **Optimal:** Reached for naturally on unfamiliar multi-file repos across **TS, JS, Go, Rust, and Python** (`P1-orient` `tobi/qmd`: `refs("src/store.ts")`, `refs("src/llm.ts")`, `refs({ queries })` fired on Turn 1, cutting orientation to 11 turns vs Stock Pi's 24!). Maps callers, directory topology, cross-stack contracts, and shared-state writers/readers while pre-authorizing `[caller#HASH]` windows for immediate Turn-2 `edit`.
+- **Optimal:** Reached for naturally on unfamiliar multi-file repos across **TS, JS, Go, Rust, and Python** (e.g., `refs("src/store.ts")`, `refs("src/llm.ts")`, `refs({ queries })` on Turn 1 cutting multi-module orientation from 24 turns to 11). Maps callers, directory topology, cross-stack contracts, and AST-verified shared-state writers/readers while pre-authorizing `[caller#HASH]` windows for immediate Turn-2 `edit`.
 - **Acceptable Skip:** Empty greenfield folder; localized 1-file edit; or searching symbols that don't yet exist in non-test source (only in newly injected tests).
 - **Degradation Red Flags:**
   - `0` `refs` calls (and `0` `<thinking>` mentions) on multi-file refactors in Go/Rust/Python/TS where caller/coupling topology is the core question (`grafana-ts`, `k6-go`), replaced by giant pipe-regex `grep` or `bash("git grep")`.
@@ -38,8 +38,8 @@ related: [README.md, mentality-and-reasoning.md, hooks-and-teaching.md]
 - **Optimal:** Uses targeted symbol/block reads (`::Symbol`, `:skeleton`, `grep:`), clean full reads on medium files, or bounded multi-file batches (`<=40 KB`) in architecture order, carrying `[path#HASH]` directly into `edit`.
 - **Acceptable Skip:** Small file already shown in full via `grep({ expand: true })` or `refs` caller window.
 - **Degradation Red Flags:**
-  - Re-reading a file **the agent itself authored** just to satisfy unseen-line guards (`recli` 13× `app.py`).
-  - `>=4` blind range slices of the same file (`Battleship slicing`), or `read({ paths })` dropping tail lines from `continue: read(...)`.
+  - Re-reading a file **the agent itself authored** just to satisfy unseen-line guards (13× repeat reads of one self-authored dispatcher).
+  - `>=4` blind range slices of the same file (`Battleship slicing`), or `read({ paths })` shared-budget starvation outlining small files (`<15 KB`) or dropping explicit range slices.
   - Missing top-level imports/constants in large-file summaries forcing catch-up `:1..45` reads (hiding an already-raised threshold constant near the top of a renderer file).
   - Silent `0`-hit false negatives in `read({ path, grep })` on long JSONL lines or `{col}` glob collisions.
 
@@ -48,14 +48,14 @@ related: [README.md, mentality-and-reasoning.md, hooks-and-teaching.md]
 - **Acceptable Skip:** New file creation or deliberate full rewrite (`write`).
 - **Degradation Red Flags:**
   - Falling back to `bash` (`sed`, `perl`, `python -c`, `cat <<EOF`) to edit code — ALWAYS ask *why*: genuinely programmatic transform, or `edit` friction?
-  - Refusing unique `REPLACE MATCH:` on unseen lines inside a file this session itself authored with a current `#HASH` (`recli` T54).
+  - Refusing unique `REPLACE MATCH:` on unseen lines inside a file this session itself authored with a current `#HASH`.
   - Failing `match_not_found` solely on a harmless leading/trailing blank line when non-blank anchor lines match uniquely.
 
 ### 1.5 `write` — Creating & Splitting Modules
 - **Optimal:** Supports creating/overwriting cohesive sibling modules cleanly in 1 atomic batch (`files: [...]` + `verify` + `lsp` parity with `edit`), returning compact receipts (`#HASH + lines + outline`, zero 400-line self-echo).
 - **Acceptable Skip:** Targeted modifications to existing files (`edit`).
 - **Degradation Red Flags:**
-  - Single-file-only `write` (lacking `verify`/`lsp`) pressuring an agent that *wanted* `schema.rs` + `sim.rs` + `main.rs` into dumping 867 lines into one `src/main.rs` (`arazu` T29!).
+  - Single-file-only `write` (lacking `verify`/`lsp`) pressuring an agent that *wanted* `schema.rs` + `sim.rs` + `main.rs` into dumping 867 lines into one `src/main.rs`.
   - Post-write `[shape]` receipts recommending absurd mechanical splits (`extract main -> main-helpers.rs`).
 
 ### 1.6 `docs_search` — Internal Docs, ADRs & Knowledge Vaults
@@ -74,12 +74,12 @@ related: [README.md, mentality-and-reasoning.md, hooks-and-teaching.md]
 
 ### 1.8 `codemode`, `bash` & `jobs` — Live Probing, Data Processing & Builds
 - **Optimal:**
-  - Uses `codemode` (`v8` or `python3`, **1 syntax layer**) for empirical library probing (`datagate` T5–T8 `charset_normalizer`), structured JSON/HTML/SQLite queries, and black-box CLI/HTTP test matrices with persistent `[heap:]`.
+  - Uses `codemode` (`v8` or `python3`, **1 syntax layer**) for empirical library probing (e.g. testing encoding detection on short Latin-1/CP1252 fixtures in 4 lines), structured JSON/HTML/SQLite queries, and black-box CLI/HTTP test matrices with persistent `[heap:]` protected against global prelude shadowing.
   - Uses `bash` cleanly for native builds/compilers/test suites/git and `jobs({ untilMatch })` for background processes.
 - **Acceptable Skip:** 2–5 independent simple top-level calls (`read`/`grep`/`refs`/`find`); direct `cargo test` / `go test` / `pytest` in `bash`.
 - **Degradation Red Flags:**
   - Triple-nested `codemode(js) → bash("curl ... | python3 -c '...'")` escaping crashes; re-downloading the same URL 4×; `bash` `git grep`/`rg`/`sed` replacing broken core tools.
-  - Re-typing throwaway black-box test scripts and dropping a previously failing edge case (`clirs` `-5d`).
+  - Re-typing throwaway black-box test scripts and dropping a previously failing edge case to get a green check.
   - Runtime/bridge defects (`text()` `ReferenceError`, `process.execPath === undefined`, `fs.withTempDir` refusing `fs.write` in read-only profiles, `bash` advertising `jobs(...)` when `jobs` is excluded).
 
 ### 1.9 `lsp_validate`, `diff`, `ego`, `subagent` & `compress`

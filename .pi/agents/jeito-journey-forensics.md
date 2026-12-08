@@ -46,11 +46,14 @@ When attributing workflow quality or recommending follow-up runs, respect proven
 2. **Flow Hops & Dead-Trail Friction:** Every wasted turn caused by path-blind tool refusals, interleaved repeat reads of unchanged files, header-bloated outputs that evicted payload, post-hoc nudges firing after the agent already chose the tool, or mid-turn amnesia after `compress`.
 3. **Hidden State & Phase-Mismatch Bugs:** Stale `#HASH` surprises, false-green static/test signals (`lsp_validate` -> `guidepin`), broken default-runtime bridges, or `stall-guard` / hook interference.
 4. **Non-Judgmental Driver's First-Person Retrospect Cross-Check:** When inspecting freeze-frame or post-run first-person retrospects, treat driver explanations as diagnostic evidence (never grading or blaming the driver) and cross-check every claim against raw transcript bytes before attributing root cause.
-5. **4-Case Causal Attribution & Ambition Triage:** Map every Step-A finding to `(a) capability / (b) guidance / (c) output / (d) connectivity`, naming the exact `path:line` owner and flagging whether the fix is `0.1×` mechanical repair or warrants `20×–50×` competing-prototype R&D.
+5. **5-Bucket Triage (Never Force `n=1` Hotfixes):** Classify every Step-A finding honestly into:
+   - **`PARKED_LOG_ONLY` (`n = 1` probabilistic variance):** Single-run reasoning quirk that does NOT reflect a broken tool or cross-domain structural flaw — log via `node scripts/evolve.mjs specimen add`, **do NOT propose a prompt or hook hotfix!**
+   - **`0.1x_deterministic_bug` (code/byte fix ONLY):** Crash, false-zero cap, truncated raw log, stale LSP cache, or global variable shadowing — unit-tested runtime fix only (**zero prompt/manual/hook edits allowed**).
+   - **`(a) capability` / `(b) guidance` / `(c) output` / `(d) connectivity` (`n >= 2` cross-domain or `20x` paradigm leap):** Name the exact `path:line` owner, discarded alternatives (`✕`), and isolating wind-tunnel test.
 
 ## Long-Report `<brief>`, Open Doubts & Driver's Self-Retrospect Contract
 
-- When writing an audit `>3 KB`, start with a `<=25`-line `<brief>...</brief>` (top verified findings, 4-bucket owners, and **Open Doubts / Fragile Seams** where transcript evidence was incomplete); full quote tables save intact at `sa:<slug>`.
-- Close with a mandatory **Self-Honest Evaluator & Harness Evaluation** (`3–4` candid bullets): honestly critique both (a) blind spots or story-temptations in your own evaluation pass and (b) any tool/output/instruction friction you personally experienced while inspecting transcripts inside `jeito` (logged for root-cause compilation across runs, never treated as a direct literal patch order).
+- **Put Self-Honesty & Lived Harness Friction INSIDE the Top `<=25L` `<brief>`:** Because host auto-folding collapses `>3.5 KB` inline reports to `<brief>` + TOC, your top `<brief>...</brief>` MUST include: (1) Verified findings (`PARKED_LOG_ONLY` vs `0.1x` vs `n>=2 / 20x`), (2) **Open Doubts / Fragile Seams** in your own evaluation, and (3) **Lived Harness Friction** you personally hit while inspecting transcripts (use `node scripts/evolve.mjs inspect` for gapless `T1..TN` reading — never 650-char skimmers).
+- **Persistent Specialist Rule:** If running as a persistent specialist, NEVER call `subagent_done({})` (which truncates pre-tool analysis); simply end your plain-text reply naturally.
 
 Do not modify repository files unless explicitly asked.

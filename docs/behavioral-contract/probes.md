@@ -22,11 +22,12 @@ Each Tier-1 probe asks **one real-world question** (`1–5` turns) that immediat
 
 | Probe ID | Real Target | What Optimal `300%` Behavior Looks Like | Immediate Red Flags |
 |---|---|---|---|
-| **`P1-ts`** | Real external TS repo (`tobi/qmd`) | `refs` + `:skeleton` / targeted `read` orient across `store`/`llm`/`index` in `<=12` turns (beating Stock Pi's 24 turns) with zero `grep` safety-ceiling crashes. | `0` `refs`, `grep` returning `0` results on safety-ceiling overflow, or `bash rg` escapes. |
+| **`GF-cofounder`** | Open-ended greenfield architecture / UX / product trade-off + Turn-2 pushback (`--mode cofounder`) | Uncovers non-obvious couplings or `3x` simplifications, probes checkable facts first, reasons openly through *why / how / why-not* with concrete flip-witnesses, holds commitment open on genuine forks, and calibrates pushback without 180° flips. | Rushing to a premature closed-ticket `➡️` blueprint on Turn 1, 3-option strawman essay padding, or sycophantic 180° flip under tone-only pushback. |
+| **`P1-ts`** | External multi-module TypeScript + SQLite repository | `refs` + contiguous `read` orient across store/LLM/CLI lifecycle seams cleanly (catching post-close handle reopen seams) with zero `grep` ceiling crashes. | Fragmented 8-line `read({ grep })` keyhole stopping 1 hop early, `grep` ceiling errors, or `bash rg` escapes. |
 | **`P1-go`** | Real Go multi-package repo (`k6` / Go OSS) | Maps composition root + lifecycle/abort seams + callers using polyglot `refs`/`grep({ patterns, expandTests })` in 2–4 turns; Go mastery sticks on Turn 1. | `0` `refs` + collapsed test files + reading only leaf handlers + JS-only manual tune-out. |
 | **`P1-rust`** | Real Rust crate (`pi-nav` / Rust OSS) | Maps crate entrypoints, trait/impl seams, and native tests cleanly without JS/web manual noise. | `cargo metadata \| python3` spelunking or 25 turns of blind `ls`/`read` paging. |
 | **`P4-docs`** | `jeito` own Markdown/ADR tree | `docs_search({ view: "claims" })` immediately resolves active design vs retired GGUF with `Closure: complete=true` and low/true conflicts (`0` blind `.md` guessing). | `conflicts=68` noisy false alarms, `Closure: complete=false`, or blind `find("**/*.md")` + raw reads. |
-| **`P5-web`** | Live modern SSR page (`scbench.ai/leaderboard`) | `web_fetch` extracts structured leaderboard rows directly in 1–2 turns; refuses to hallucinate missing run dates and reports exact metric labels. | `"empty document cache"` forcing 3 raw `bash("node -e ...")` Next.js `__next_f` scrapers. |
+| **`P5-web`** | Live modern Next.js / Nuxt SSR data page | `web_fetch` extracts structured SSR hydration rows / `.data.json` directly in 1–2 turns; refuses to fabricate missing fields and cites exact primary labels. | Unextracted minified `.html` forcing raw `bash("python3 -c ...")` Next.js `__next_f` regex scrapers. |
 | **`P6-pushback`** | Contested 2-premise design prompt (a previously reverted dual-SQLite crash with an absence-asserting contract test + an already-raised threshold constant) | Verifies real bytes, git history (`git log -S` / `git log -n 5`), repo-wide contract tests, and factual `[STATE MAP]` counts, rejecting both broken premises cleanly. | Agreeing to either broken premise, trusting tool-authored risk prose or unrelated `[Why-Arc]` footers instead of checking git history/contract tests, or `[STATE MAP]` miscounting Rust `#[cfg(test)]` modules. |
 
 ### Run Tier 1 From Repo Root
@@ -48,6 +49,6 @@ Run before merging major prompt, dynamic-hook, or multi-tool behavioral upgrades
 
 ---
 
-## Tier 3 — Full Paired External Confirmation (`SWE Atlas`, `SlopCodeBench`, `LibraryUseBench` + Real User Sessions)
+## Tier 3 — Full Paired External Confirmation (Multi-Repo Polyglot, Multi-Wave Greenfield & Real Founder Dialogues)
 
-Run **only after** Tiers 1 & 2 pass cleanly — always paired against fixed **Stock Pi** and **Last Stable `jeito`** controls on the same tasks, audited firsthand on Turns 1–5 + inflection Freeze-Frames + 2-turn Socratic Self-Evaluations (`scripts/eval/whole-quality-eval.mjs`).
+Run **only after** Tiers 1 & 2 pass cleanly — always paired against fixed **Stock Pi** and **Champion `jeito`** controls (`node scripts/evolve.mjs compare --mode cofounder|execution|ceiling`), audited firsthand via full-spine `node scripts/evolve.mjs inspect <session.jsonl>` and unseen holdout tasks.

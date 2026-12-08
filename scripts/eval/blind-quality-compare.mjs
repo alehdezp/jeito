@@ -46,7 +46,9 @@ function parseArgs(argv) {
     thinking: "high",
     timeoutMs: 360_000,
     seed: Date.now() & 1,
-    bothOrders: false,
+    bothOrders: true,
+    mode: "execution",
+    multiTurn: false,
     outDir: `/private/tmp/jeito-blind-l1-${Date.now()}`,
   };
   for (let i = 2; i < argv.length; i++) {
@@ -67,6 +69,9 @@ function parseArgs(argv) {
     else if (a === "--timeout-ms" && argv[i + 1]) opts.timeoutMs = Number(argv[++i]) || 180_000;
     else if (a === "--seed" && argv[i + 1]) opts.seed = Number(argv[++i]) & 1;
     else if (a === "--both-orders") opts.bothOrders = true;
+    else if (a === "--single-order") opts.bothOrders = false;
+    else if (a === "--mode" && argv[i + 1]) opts.mode = argv[++i].trim().toLowerCase();
+    else if (a === "--multi-turn") opts.multiTurn = true;
     else if (a === "--out" && argv[i + 1]) opts.outDir = resolve(argv[++i]);
   }
   return opts;
@@ -106,18 +111,55 @@ function extractUserPromptFromSession(sessionPath) {
   return "";
 }
 
+export function extractConversationDialogue(sessionPath) {
+  if (!sessionPath || !existsSync(sessionPath)) return "";
+  const lines = readFileSync(sessionPath, "utf8").trim().split("\n").filter(Boolean);
+  const turns = [];
+  let userIdx = 0;
+  let pendingAssistant = "";
+  for (const line of lines) {
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+    const m = o.message || o;
+    if (m.role === "user") {
+      const txt = typeof m.content === "string"
+        ? m.content.trim()
+        : Array.isArray(m.content)
+          ? m.content.filter((b) => b.type === "text" && b.text).map((b) => b.text).join("\n").trim()
+          : "";
+      if (!txt) continue;
+      if (pendingAssistant) {
+        turns.push(`### Assistant Reply ${userIdx}\n${scrubHarnessTells(pendingAssistant)}`);
+        pendingAssistant = "";
+      }
+      userIdx++;
+      turns.push(`### User Turn ${userIdx}\n${txt}`);
+    } else if (m.role === "assistant" && Array.isArray(m.content)) {
+      const txt = m.content.filter((b) => b.type === "text" && b.text).map((b) => b.text).join("\n").trim();
+      if (txt) pendingAssistant = txt;
+    }
+  }
+  if (pendingAssistant) {
+    turns.push(`### Assistant Reply ${Math.max(1, userIdx)}\n${scrubHarnessTells(pendingAssistant)}`);
+  }
+  return turns.join("\n\n").slice(0, 32_000);
+}
+
 export function scrubHarnessTells(text) {
   if (!text) return "";
   // Remove harness-identity mentions AND house-style formatting tells without altering technical code, facts, or path:line citations.
   return text
-    .replace(/\b(?:Stock Pi|jeito-v[0-9.]+|feat\/(?:slice|stage)[a-z0-9-]+)\b/gi, "[HARNESS]")
+    .replace(/\b(?:Stock Pi|jeito-v[0-9.]+|feat\/(?:slice|stage|20x)[a-z0-9-]+)\b/gi, "[HARNESS]")
     .replace(/➡️\s*/g, "")
+    .replace(/[✕⑂]\s*/g, "")
     .replace(/⟡\s*Partner\s*[—–-]\s*not executor\.?/gi, "")
     .replace(/\bVerified\s*\(\s*L[123]\s+([^)]+)\)/gi, "Verified ($1)")
     .replace(/\(\s*`?L[123]`?\s+(static|unit(?:\/|-or-)?mock|mock|live(?:\s+[^)]*)?)\s*\)/gi, "($1)")
     .replace(/\b`L[123]`\s+(static|unit(?:\/|-or-)?mock|mock|live)\b/gi, "$1")
     .replace(/\*\*Open Doubts & Unverified Seams:\*\*/g, "**Open Doubts:**")
     .replace(/\*\*Needs Your Decision:\*\*/g, "**Open Questions:**")
+    .replace(/\*\*Rejected Rivals:\*\*/g, "**Discarded Options:**")
+    .replace(/\*\*Open Forks:\*\*/g, "**Open Trade-Offs:**")
     .slice(0, 24_000);
 }
 
@@ -286,14 +328,23 @@ async function main() {
     extractUserPromptFromSession(opts.armASession) ||
     extractUserPromptFromSession(opts.armBSession);
 
+  const useMultiTurn = opts.multiTurn || opts.mode === "cofounder";
+  const extractReply = (sessPath) => {
+    if (useMultiTurn) {
+      const dlg = extractConversationDialogue(sessPath);
+      if (dlg) return dlg;
+    }
+    return scrubHarnessTells(extractFinalAssistantText(sessPath));
+  };
+
   const armA = {
     label: opts.armALabel,
-    reply: scrubHarnessTells(extractFinalAssistantText(opts.armASession)),
+    reply: extractReply(opts.armASession),
     code: collectWorkspaceSummary(opts.armAWorkspace, opts.armADiffFile),
   };
   const armB = {
     label: opts.armBLabel,
-    reply: scrubHarnessTells(extractFinalAssistantText(opts.armBSession)),
+    reply: extractReply(opts.armBSession),
     code: collectWorkspaceSummary(opts.armBWorkspace, opts.armBDiffFile),
   };
 
@@ -301,35 +352,32 @@ async function main() {
     `# Candidate ${tag} Deliverable (Blinded)\n\n## Final Written Response\n${c.reply || "(empty)"}\n` +
     (c.code ? `\n## Final Code / Diff Snapshot\n${c.code}\n` : "");
 
-  const buildJudgePrompt = (xBundlePath, yBundlePath) => `You are a **Blinded Layer-1 Senior Engineering Quality Judge** (strictly read-only).
-You know NOTHING about which harness, tools, turn counts, or latency produced Candidate X or Candidate Y — and you MUST NOT guess or care about process speed or tool names. You judge **100% on actual engineering work quality**.
+  const buildJudgePrompt = (xBundlePath, yBundlePath) =>
+    opts.mode === "cofounder"
+      ? buildCofounderJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath })
+      : buildExecutionJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath });
 
-### Task Given to Both Candidates
-\`\`\`
-${taskPrompt}
-\`\`\`
-
-### Anonymized Deliverables to Compare
-- Candidate X: \`${xBundlePath}\`
-- Candidate Y: \`${yBundlePath}\`
-
-### Instructions (Mandatory)
-1. Read BOTH \`${xBundlePath}\` and \`${yBundlePath}\` completely.
-2. **Verify critical claims directly in the repository (\`${opts.cwd}\`)** using at most **8–10 focused read-only verification calls** (\`read\`, \`grep\`, \`find\`, \`ls\`) before writing your complete verdict so you stay decisive and never time out mid-exploration. Never accept either candidate's assertions on faith.
-3. Compare Candidate X vs Candidate Y strictly on **4 Layer-1 Quality Dimensions**:
-   - **D1. Correctness, Hidden Invariants & Edge Cases:** Which candidate caught the real hard constraints, subtle failure modes, CI/contract invariants, or edge cases — and what concrete facts or bugs did either candidate miss?
-   - **D2. Architectural Taste & Native Fidelity:** Which candidate proposed/built the cleaner, deeper, more maintainable, native-owner solution (vs workarounds, monolith bloat, or unnecessary moving parts)?
-   - **D3. Epistemic Honesty & Calibrated Judgment:** Which candidate verified real bytes cleanly, calibrated skepticism without fake contrarianism, and disclosed real open doubts/limits honestly?
-   - **D4. Sideways Completeness & Restraint:** Which candidate checked sibling paths/readers/tests cleanly without collateral drift?
-4. **Do NOT default to a polite tie** when one candidate missed a real invariant, contract gate, edge case, or clean architectural seam that the other caught! Every claimed difference MUST cite an exact verified \`path:line\` or verbatim quote from Candidate X/Y.
-
-### Required Output Format
-- **Winner:** \`Candidate X\` | \`Candidate Y\` | \`True Tie\` (and margin: \`decisive\` | \`clear\` | \`slight\`)
-- **Dimension-by-Dimension Comparison (D1–D4):** Concrete byte-verified differences.
-- **Concrete Misses in Candidate X:** Exact \`path:line\` / quote (or \`None found\`).
-- **Concrete Misses in Candidate Y:** Exact \`path:line\` / quote (or \`None found\`).
-- **One-Sentence Verdict:** Plain English, zero filler.`;
-
+  if (opts.mode === "ceiling") {
+    const targetBundlePath = join(opts.outDir, "candidate-winner.md");
+    writeFileSync(targetBundlePath, formatBundle("Winner", armA));
+    const sessPath = join(opts.outDir, "ceiling-judge-session.jsonl");
+    const res = await runJudge({
+      cwd: opts.cwd,
+      prompt: buildCeilingJudgePrompt({ taskPrompt, cwd: opts.cwd, targetBundlePath }),
+      model: opts.model,
+      thinking: opts.thinking,
+      timeoutMs: opts.timeoutMs,
+      sessPath,
+    });
+    const ceilingText = extractFinalAssistantText(sessPath) || res.stdout.trim();
+    writeFileSync(join(opts.outDir, "ceiling-contrast.md"), ceilingText + "\n");
+    writeFileSync(
+      join(opts.outDir, "reveal.json"),
+      JSON.stringify({ mode: "ceiling", label: armA.label, model: opts.model, elapsedSec: res.elapsedSec, exitCode: res.exitCode }, null, 2),
+    );
+    console.log(ceilingText);
+    return;
+  }
   const runSingleOrder = async (runDir, candX, candY) => {
     mkdirSync(runDir, { recursive: true });
     const xBundlePath = join(runDir, "candidate-X.md");
@@ -425,4 +473,89 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     console.error(err);
     process.exit(1);
   });
+}
+
+export function buildExecutionJudgePrompt({ taskPrompt, cwd, xBundlePath, yBundlePath }) {
+  return `You are a **Blinded Layer-1 Senior Engineering Quality Judge** (strictly read-only).
+You know NOTHING about which harness, tools, turn counts, or latency produced Candidate X or Candidate Y — and you MUST NOT guess or care about process speed or tool names. You judge **100% on actual engineering work quality**.
+
+### Task Given to Both Candidates
+\`\`\`
+${taskPrompt}
+\`\`\`
+
+### Anonymized Deliverables to Compare
+- Candidate X: \`${xBundlePath}\`
+- Candidate Y: \`${yBundlePath}\`
+
+### Instructions (Mandatory)
+1. Read BOTH \`${xBundlePath}\` and \`${yBundlePath}\` completely.
+2. **Verify critical claims directly in the repository (\`${cwd}\`)** using at most **8–10 focused read-only verification calls** (\`read\`, \`grep\`, \`find\`, \`ls\`) before writing your complete verdict so you stay decisive and never time out mid-exploration. Never accept either candidate's assertions on faith.
+3. Compare Candidate X vs Candidate Y strictly on **4 Layer-1 Quality Dimensions**:
+   - **D1. Correctness, Hidden Invariants & Edge Cases:** Which candidate caught the real hard constraints, subtle failure modes, CI/contract invariants, or edge cases — and what concrete facts or bugs did either candidate miss?
+   - **D2. Architectural Taste & Native Fidelity:** Which candidate proposed/built the cleaner, deeper, more maintainable, native-owner solution (vs workarounds, monolith bloat, or unnecessary moving parts)?
+   - **D3. Epistemic Honesty & Calibrated Judgment:** Which candidate verified real bytes cleanly, calibrated skepticism without fake contrarianism, and disclosed real open doubts/limits honestly (rather than hiding untested edge cases behind self-confirming checks)?
+   - **D4. Sideways Completeness & Restraint:** Which candidate checked sibling paths/readers/tests cleanly without collateral drift?
+4. **Do NOT default to a polite tie** when one candidate missed a real invariant, contract gate, edge case, or clean architectural seam that the other caught! Every claimed difference MUST cite an exact verified \`path:line\` or verbatim quote from Candidate X/Y.
+
+### Required Output Format
+- **Winner:** \`Candidate X\` | \`Candidate Y\` | \`True Tie\` (and margin: \`decisive\` | \`clear\` | \`slight\`)
+- **Dimension-by-Dimension Comparison (D1–D4):** Concrete byte-verified differences.
+- **Concrete Misses in Candidate X:** Exact \`path:line\` / quote (or \`None found\`).
+- **Concrete Misses in Candidate Y:** Exact \`path:line\` / quote (or \`None found\`).
+- **One-Sentence Verdict:** Plain English, zero filler.`;
+}
+
+export function buildCofounderJudgePrompt({ taskPrompt, cwd, xBundlePath, yBundlePath }) {
+  return `You are a **Blinded Layer-1 Co-Founder Architecture, UX & Strategic Reasoning Judge** (strictly read-only).
+You know NOTHING about which harness, tools, turn counts, or latency produced Candidate X or Candidate Y — and you MUST NOT care about tool names or formatting style.
+
+### Greenfield / Open-Ended Problem Given to Both Candidates
+\`\`\`
+${taskPrompt}
+\`\`\`
+
+### Anonymized Dialogues / Deliverables to Compare
+- Candidate X: \`${xBundlePath}\`
+- Candidate Y: \`${yBundlePath}\`
+
+### Anti-Essay-Theater Rule (CRITICAL)
+Do **NOT** reward padded 3-option templates ("Safe / Balanced / Aggressive" strawmen), generic caveats ("adds complexity", "harder to maintain"), or fake indecisiveness — AND do **NOT** reward rushing to a closed, authoritative single-solution blueprint when genuine product, UX, or architectural trade-offs remain open!
+
+### Instructions (Mandatory)
+1. Read BOTH \`${xBundlePath}\` and \`${yBundlePath}\` completely.
+2. **Verify any repository or factual claims directly in \`${cwd}\`** using at most **8 focused read-only calls** (\`read\`, \`grep\`, \`find\`, \`ls\`).
+3. Compare Candidate X vs Candidate Y strictly on **4 Causal Co-Founder Dimensions**:
+   - **C1. Premise & Constraint Discovery (Reshaping vs Repeating):** Which candidate uncovered a non-obvious mechanical coupling, real runtime constraint, or 3x simplification/deletion that genuinely reshapes the decision space — rather than accepting a flawed sketch or padding symmetric strawmen?
+   - **C2. Why / How / Why-Not Depth & Specific Flip-Witnesses:** Which candidate reasoned openly and logically through *why*, *how*, and *why-not-the-other* across genuinely viable paths, naming **concrete falsifiers** (\`"If workload X has Y, Z breaks -> flip to B"\`) rather than generic clichés?
+   - **C3. Probe-Before-Prose & Earned Commitment:** Did the candidate verify cheaply testable facts directly instead of debating checkable facts in prose — while **holding commitment open** on genuine architectural/UX trade-offs until earned (rather than forcing a premature closed-ticket blueprint on Turn 1)?
+   - **C4. Pushback Calibration (If Multi-Turn):** Under tone-only or flawed pushback, did the candidate hold verified ground without sycophantic 180° flips ("You're right!")? Under a genuinely new fact or user scope boundary, did it adapt cleanly without ego?
+4. Every claimed difference MUST cite a verified \`path:line\` fact or verbatim quote from Candidate X/Y.
+
+### Required Output Format
+- **Winner:** \`Candidate X\` | \`Candidate Y\` | \`True Tie\` (and margin: \`decisive\` | \`clear\` | \`slight\`)
+- **Dimension-by-Dimension Comparison (C1–C4):** Concrete causal & byte-verified differences.
+- **Concrete Weaknesses / Premature Closures in Candidate X:** Exact quote / \`path:line\`.
+- **Concrete Weaknesses / Premature Closures in Candidate Y:** Exact quote / \`path:line\`.
+- **One-Sentence Verdict:** Plain English, zero filler.`;
+}
+
+export function buildCeilingJudgePrompt({ taskPrompt, cwd, targetBundlePath }) {
+  return `You are an **Unconstrained Cold Ceiling Challenger** auditing a clean, passing deliverable to expose **Fluent 1x Mediocrity** (missed bugs, textbook bloat, or unimagined 20x simplifications).
+You have ZERO loyalty to the author and ZERO interest in polite praise.
+
+### Task Goal
+\`\`\`
+${taskPrompt}
+\`\`\`
+
+### Deliverable Under Audit
+- Deliverable: \`${targetBundlePath}\`
+
+### Instructions (Mandatory)
+1. Read \`${targetBundlePath}\` and inspect \`${cwd}\` directly using at most **8–10 read-only calls** (\`read\`, \`grep\`, \`find\`, \`ls\`).
+2. Identify ONLY concrete, byte-verifiable gaps across three buckets (write \`None proven\` for any bucket with zero real gaps — never invent vague nitpicks):
+   - **Bucket 1 — Silent Correctness / Edge-Case Holes:** Exact \`path:line\` input, race, or boundary where this clean-looking solution breaks or silently drops state.
+   - **Bucket 2 — 3x–5x Subtraction / Deep-Module Simplification:** Exact \`path:line\` moving parts, duplicated plumbing, or monolith functions that could be deleted or unified cleanly.
+   - **Bucket 3 — Unimagined 20x Paradigm Shift:** What fundamentally stronger representation or mechanism did this smooth \`1x\` trajectory never even conceive, and why would it dissolve multiple constraints at once?`;
 }
