@@ -101,8 +101,8 @@ async function runSingleStream(
   mockResponder?: (role: "inventor" | "skeptic", wave: number, prompt: string) => Promise<string> | string,
   peerRole: "inventor" | "skeptic" = "inventor",
   wave = 1,
-  reasoning: "low" | "medium" | "high" = "high",
-  perWaveTimeoutMs = 50_000,
+  reasoning: "low" | "medium" | "high" = "medium",
+  perWaveTimeoutMs = 48_000,
 ): Promise<string> {
   const lastUserPrompt = history.filter((h) => h.role === "user").at(-1)?.text ?? "";
   if (typeof mockResponder === "function") {
@@ -193,7 +193,7 @@ export async function executeIntentSpar(
         "council.spar(question, { myHypothesis }) requires `myHypothesis` (>=120 chars summarizing your own first-principles thesis, key assumptions, and top open doubt) — form your own full-stack reasoning FIRST so council acts as an additive high-thinking adversary rather than anchoring initial framing.",
     };
   }
-  const reasoning: "low" | "medium" | "high" = "high";
+  const reasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "medium";
   const mockResponder = typeof (obj as any)._mockResponder === "function" ? (obj as any)._mockResponder : undefined;
   const spine = extractSessionIntentSpine(ctx);
   const blindInventorPacket = [
@@ -214,11 +214,16 @@ export async function executeIntentSpar(
   const invHistory: CouncilPeerTurn[] = [{ role: "user", text: blindInventorPacket }];
   const skepHistory: CouncilPeerTurn[] = [{ role: "user", text: targetedSkepticPacket }];
 
-  // Single Asymmetric Parallel HIGH-Thinking Wave (~24s total, 0 low-thinking anchoring!)
-  const [invOut, skepOut] = await Promise.all([
+  // Single Asymmetric Parallel Wave (~16-24s total, resilient if 1 peer hits provider jitter)
+  const [invSettled, skepSettled] = await Promise.allSettled([
     runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, invHistory, signal, mockResponder, "inventor", 1, reasoning),
     runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 1, reasoning),
   ]);
+  if (invSettled.status === "rejected" && skepSettled.status === "rejected") {
+    throw invSettled.reason;
+  }
+  const invOut = invSettled.status === "fulfilled" ? invSettled.value : "(Peer A timed out under provider load; evaluate Peer B independently)";
+  const skepOut = skepSettled.status === "fulfilled" ? skepSettled.value : "(Peer B timed out under provider load; evaluate Peer A independently)";
   invHistory.push({ role: "assistant", text: invOut });
   skepHistory.push({ role: "assistant", text: skepOut });
 
@@ -280,11 +285,16 @@ export async function executeIntentPoke(
   room.inventorHistory.push({ role: "user", text: pokeText });
   room.skepticHistory.push({ role: "user", text: pokeText });
 
-  const pokeReasoning: "low" | "medium" | "high" = "high";
-  const [invReply, skepReply] = await Promise.all([
+  const pokeReasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "medium";
+  const [invPoke, skepPoke] = await Promise.allSettled([
     runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, room.inventorHistory, signal, mockResponder, "inventor", nextRound, pokeReasoning),
     runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, room.skepticHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning),
   ]);
+  if (invPoke.status === "rejected" && skepPoke.status === "rejected") {
+    throw invPoke.reason;
+  }
+  const invReply = invPoke.status === "fulfilled" ? invPoke.value : "(Peer A timed out under provider load; evaluate Peer B independently)";
+  const skepReply = skepPoke.status === "fulfilled" ? skepPoke.value : "(Peer B timed out under provider load; evaluate Peer A independently)";
   room.inventorHistory.push({ role: "assistant", text: invReply });
   room.skepticHistory.push({ role: "assistant", text: skepReply });
   room.rounds = nextRound;
