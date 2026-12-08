@@ -21,6 +21,8 @@ import {
   parseSessionTranscript,
   recordLineageEntry,
   validateLineageEntry,
+  evaluateRealityInvariants,
+  extractPrefixBeforeTurn,
 } from "../scripts/evolve.mjs";
 import {
   buildCeilingJudgePrompt,
@@ -367,6 +369,36 @@ test("6. auditSessionOrgans & diffTrajectories deterministically flag Severity-0
 
     const diff = diffTrajectories({ championPath: join(dir, "champ.jsonl"), candidatePath: candPath });
     assert.ok(diff.sightGaps.some((g) => g.file === "test/formal/StoreLifecycle.tla"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("7. evaluateRealityInvariants blocks MEDIOCRE_WIN and extractPrefixBeforeTurn slices long traces before commitment turn Tk", () => {
+  const dir = makeTempDir("evolve-v31-");
+  try {
+    const failInv = evaluateRealityInvariants({ command: "exit 1", candidateCwd: dir });
+    assert.equal(failInv.candidatePassed, false);
+    assert.equal(failInv.status, "MEDIOCRE_WIN_INVARIANTS_FAILED");
+
+    const passInv = evaluateRealityInvariants({ command: "exit 0", candidateCwd: dir });
+    assert.equal(passInv.candidatePassed, true);
+    assert.equal(passInv.status, "INVARIANTS_PASSED");
+
+    const sess = join(dir, "long.jsonl");
+    writeFileSync(sess, [
+      JSON.stringify({ type: "session", id: "orig", cwd: dir }),
+      JSON.stringify({ message: { role: "user", content: "Start" } }),
+      JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Turn 1 ok" }] } }),
+      JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Turn 2 wrong lock-in" }] } }),
+      JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Turn 3 downstream" }] } }),
+    ].join("\n") + "\n");
+    const forkPath = join(dir, "fork-t2.jsonl");
+    const bt = extractPrefixBeforeTurn({ sessionPath: sess, beforeTurn: 2, outPath: forkPath });
+    assert.equal(bt.assistantTurnsRetained, 1);
+    const forkText = readFileSync(forkPath, "utf8");
+    assert.match(forkText, /Turn 1 ok/);
+    assert.equal(forkText.includes("Turn 2 wrong lock-in"), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -749,6 +749,7 @@ export function diffTrajectories({ stockPath = "", championPath = "", candidateP
   }
 
   return {
+    usageNote: "QUALITY_FIRST_DIAGNOSTIC_ONLY — never optimize for lower token, turn, or tool counts; more thinking/input/output tokens spent raising precision, intelligence, and task quality is good.",
     summary: Object.fromEntries(
       [stock, champion, candidate].filter(Boolean).map((a) => [
         a.label,
@@ -766,6 +767,65 @@ export function diffTrajectories({ stockPath = "", championPath = "", candidateP
     candidateOrganFindings: candidate.audit.findings,
     sightGaps,
     closureCandidates: closureCandidates.slice(0, 15),
+  };
+}
+
+export function evaluateRealityInvariants({ command, candidateCwd, baselineCwd = "", timeoutMs = 60_000 }) {
+  const runOne = (cwd) => {
+    if (!cwd || !existsSync(cwd)) return null;
+    const r = spawnSync("/bin/sh", ["-lc", command], { cwd, encoding: "utf8", timeout: timeoutMs });
+    return {
+      passed: r.status === 0,
+      exitCode: r.status ?? 1,
+      output: `${r.stdout || ""}${r.stderr || ""}`.trim().slice(0, 4000),
+    };
+  };
+  const candidate = runOne(candidateCwd);
+  const baseline = baselineCwd ? runOne(baselineCwd) : null;
+  const candidatePassed = Boolean(candidate?.passed);
+  return {
+    command,
+    candidatePassed,
+    status: candidatePassed ? "INVARIANTS_PASSED" : "MEDIOCRE_WIN_INVARIANTS_FAILED",
+    candidate,
+    baseline,
+  };
+}
+
+export function extractPrefixBeforeTurn({ sessionPath, beforeTurn, outPath }) {
+  if (!Number.isInteger(beforeTurn) || beforeTurn < 1) {
+    throw new Error(`beforeTurn must be a positive integer >= 1 (got ${beforeTurn})`);
+  }
+  const rawLines = readFileSync(sessionPath, "utf8").split(/\r?\n/).filter(Boolean);
+  const kept = [];
+  let assistantTurnsSeen = 0;
+  for (const line of rawLines) {
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (obj?.type === "session") {
+      const forkId = `backtrack-t${beforeTurn}-${Date.now().toString(36)}`;
+      kept.push(JSON.stringify({ ...obj, id: forkId, parentSession: sessionPath }));
+      continue;
+    }
+    const msg = obj?.message || obj;
+    if (msg?.role === "assistant") {
+      assistantTurnsSeen += 1;
+      if (assistantTurnsSeen >= beforeTurn) break;
+    }
+    kept.push(line);
+  }
+  mkdirSync(dirname(outPath), { recursive: true });
+  writeFileSync(outPath, kept.join("\n") + "\n", "utf8");
+  return {
+    sourceSession: sessionPath,
+    beforeTurn,
+    assistantTurnsRetained: Math.min(assistantTurnsSeen, beforeTurn - 1),
+    entriesWritten: kept.length,
+    outPath,
   };
 }
 
@@ -890,6 +950,9 @@ Commands:
   node scripts/evolve.mjs goldfish-check [--base HEAD~1] [--model antigravity/gemini-4-neon]
       Spawn a pitch-stripped, zero-context cold Goldfish audit on the diff & eval rubrics (checks contamination & comprehension, zero YAGNI design veto).
 
+  node scripts/evolve.mjs backtrack <session.jsonl> --before-turn <Tk> --out <fork.jsonl>
+      Slice a multi-turn session right before commitment turn Tk (turns 1..Tk-1) with a fresh fork UUID so you can replay Tk..Tk+3 without 40-turn multi-variable noise.
+
   node scripts/evolve.mjs worktree <prep|clean> [--primary /path/to/primary-jeito]
       Link (prep) or remove (clean) gitignored .runtime / node_modules symlinks in an isolated evolution worktree.`);
 }
@@ -998,8 +1061,26 @@ async function runCli() {
   }
 
   if (subcmd === "compare") {
+    const { flags } = parseFlags(rest);
+    const invariantsCmd = typeof flags["invariants-cmd"] === "string" ? flags["invariants-cmd"] : "";
+    const forwarded = rest.filter((x, idx) => x !== "--invariants-cmd" && rest[idx - 1] !== "--invariants-cmd");
     const compareScript = join(__dirname, "eval/blind-quality-compare.mjs");
-    const r = spawnSync(process.execPath, [compareScript, ...rest], { stdio: "inherit", cwd: REPO_ROOT });
+    const r = spawnSync(process.execPath, [compareScript, ...forwarded], { stdio: "inherit", cwd: REPO_ROOT });
+    if (invariantsCmd) {
+      const candWs = typeof flags["arm-b-workspace"] === "string" ? resolve(flags["arm-b-workspace"]) : (typeof flags.cwd === "string" ? resolve(flags.cwd) : REPO_ROOT);
+      const baseWs = typeof flags["arm-a-workspace"] === "string" ? resolve(flags["arm-a-workspace"]) : "";
+      const invRes = evaluateRealityInvariants({ command: invariantsCmd, candidateCwd: candWs, baselineCwd: baseWs });
+      if (typeof flags.out === "string") {
+        const outDir = resolve(flags.out);
+        mkdirSync(outDir, { recursive: true });
+        writeFileSync(join(outDir, "invariants-verdict.json"), JSON.stringify(invRes, null, 2) + "\n", "utf8");
+      }
+      console.log(JSON.stringify(invRes, null, 2));
+      if (!invRes.candidatePassed) {
+        console.error(`MEDIOCRE_WIN_GUARD: Candidate failed reality invariants (${invRes.status}) — pairwise wins never count as 30x arrival while reality invariants fail.`);
+        process.exit(2);
+      }
+    }
     process.exit(r.status ?? 0);
   }
 
@@ -1133,6 +1214,24 @@ async function runCli() {
     ];
     const r = spawnSync("pi", args, { cwd: REPO_ROOT, env: { ...process.env, PI_CODING_AGENT_DIR: hostAgentDir }, stdio: "inherit", timeout: 240_000 });
     process.exit(r.status ?? 0);
+  }
+
+  if (subcmd === "worktree") {
+    // handled below
+  }
+
+  if (subcmd === "backtrack") {
+    const { positional, flags } = parseFlags(rest);
+    if (!positional[0] || !flags["before-turn"] || !flags.out) {
+      throw new Error("Usage: node scripts/evolve.mjs backtrack <session.jsonl> --before-turn <Tk> --out <fork.jsonl>");
+    }
+    const res = extractPrefixBeforeTurn({
+      sessionPath: resolve(positional[0]),
+      beforeTurn: Number(flags["before-turn"]),
+      outPath: resolve(String(flags.out)),
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
   }
 
   if (subcmd === "worktree") {
