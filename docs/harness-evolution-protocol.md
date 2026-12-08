@@ -37,10 +37,13 @@ Over two weeks (`301` founder prompts), well-intentioned evolution sessions repe
    - *Lock:* `evolve.mjs compare` runs **both** `--mode cofounder` (multi-turn greenfield architecture/UX/strategy & mixed-polarity pushback, explicitly penalizing both premature single-solution rushing *and* 3-option strawman essay-padding) and `--mode execution` (technical accuracy, deep-module simplicity, honest open doubts, sideways completeness).
 6. **Friction-Only Mining (Blindness to "Fluent `1x` Mediocrity") & Driver-Confession Misuse:**
    Looking only at tool errors misses smooth 3-turn runs that glide into mediocre `1x` textbook designs without conceiving a `20x` approach; conversely, taking revived-driver `--session` confessions as literal prompt/code patch orders leaks task specifics.
-   - *Lock:* Run `evolve.mjs compare --mode ceiling` (**Post-Win Cold Ceiling Contrast**) on clean winning runs to expose silent bugs, `3x–5x` deletions, and missed `20x` paradigms as `ceiling_mediocrity` specimens. Stamp all revived-driver `--session` interviews **`[UNVERIFIED DRIVER LEAD — NEVER COPY TASK DETAILS INTO PROMPTS]`**.
+   - *Lock:* Run `evolve.mjs compare --mode ceiling` (**Reality-Anchored Post-Win Cold Ceiling Contrast** — strictly disqualifying synthetic toy V8 scripts that re-encode prose assumptions) on clean winning runs to expose real-repo bugs, `3x–5x` deletions, and missed `20x–40x` paradigms as `ceiling_mediocrity` specimens. Stamp all revived-driver `--session` interviews **`[UNVERIFIED DRIVER LEAD — NEVER COPY TASK DETAILS INTO PROMPTS]`**.
 7. **Writer-Context Self-Confirmation & Delegation Drift:**
    Even with zero tool friction, an agent whose implementation already sits in context tests happy-path neighbors (`"-5"`) and dodges falsifiers (`"-5d"`) to end the turn green; and delegating primary thinking to cold subagents drags ambitious `20x` goals back to `1x` averages.
    - *Lock:* Keep primary thinking 100% with the lead co-founder mind. Use **persistent single-question `gemini-4-neon` council sparring** (never packing 3 huge questions into one turn, which hits 30K-thinking `MALFORMED_RESPONSE` loops; never calling `subagent_done({})`, which truncates pre-tool analysis) strictly to **attack** hypotheses. Break writer-context self-confirmation via **Pre-Code Boundary Locking** or an **Implementation-Blind Spec Breaker** (generating adversarial inputs from the spec + public signature while hiding implementation bytes).
+8. **Token-Driven Jargon Compression & Single-Lens Evaluation Drift:**
+   Compressing mid-inquiry into SHA/file-ticket shorthand (or auto-rehydrating stale `goal.md` files chopped after YAML frontmatter with code `#HASH`es on top) strips away founder taste and pulls the post-compress agent into narrow bug-patching; similarly, evaluating a candidate through one binary pass/fail badge misses confounded variables and silent organ lies.
+   - *Lock:* **Intent-Driven Compression & 4-Lens Co-Evolution:** Never compress mid-inquiry if sharpness drops. Post-compress rehydration places the **Chronological Verbatim Human-Intent Spine** above any code `#HASH`es. Every evolution cycle runs **4 orthogonal lenses** (`audit-organs` zero-LLM organ-lie & continuity auditor; 3-way `diff-runs` Sight-vs-Closure attribution; `--both-orders` `compare` across `cofounder | continuity | execution | ceiling` where `1-1 ORDER-SPLIT = PARITY_WITHIN_NOISE`; and `lineage meta` tracking how the framework's own lenses evolve).
 
 ---
 
@@ -57,7 +60,11 @@ node scripts/evolve.mjs inspect /path/to/session.jsonl --interview
 # 2. Log lived friction, driver leads, 0.1x bugs, or post-win ceiling gaps — and check n>=2 clusters
 node scripts/evolve.mjs specimen cluster
 
-# 3. Run the mechanical pre-eval gate (0.1x prompt fence, semantic-laundering scan, unseen-holdout & soup check)
+# 3. Deterministic Organ-Truthfulness & Continuity Audit + 3-Way Ancestral Trajectory Diff
+node scripts/evolve.mjs audit-organs /path/to/session.jsonl --cwd /path/to/repo
+node scripts/evolve.mjs diff-runs --stock /path/to/stock.jsonl --champion /path/to/champ.jsonl --candidate /path/to/cand.jsonl --cwd /path/to/repo
+
+# 4. Run the mechanical pre-eval gate (0.1x prompt fence, semantic-laundering scan, unseen-holdout & soup check)
 node scripts/evolve.mjs gate --base HEAD --tier vertical --hypothesis-id EXP-001 --holdout-task GF-01
 
 # 4. Fast Wind-Tunnel Replay (<60s): T0 cold-start takeoff OR T_pivot real-noise mid-run inflection

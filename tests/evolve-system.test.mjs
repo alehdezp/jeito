@@ -10,8 +10,10 @@ import {
   DEFAULT_LINEAGE_PATH,
   DEFAULT_SPECIMENS_PATH,
   addSpecimen,
+  auditSessionOrgans,
   classifyFourCell,
   clusterSpecimens,
+  diffTrajectories,
   evaluateDiffGate,
   formatTranscriptInspection,
   loadJsonl,
@@ -22,7 +24,9 @@ import {
 import {
   buildCeilingJudgePrompt,
   buildCofounderJudgePrompt,
+  buildContinuityJudgePrompt,
   buildExecutionJudgePrompt,
+  computeBothOrdersConsensus,
   extractConversationDialogue,
   scrubHarnessTells,
 } from "../scripts/eval/blind-quality-compare.mjs";
@@ -236,6 +240,18 @@ test("5. blind-quality-compare supports cofounder, execution, and ceiling modes,
     const ceilPrompt = buildCeilingJudgePrompt({ taskPrompt: "Build X", cwd: REPO_ROOT, targetBundlePath: "/tmp/w.md" });
     assert.match(ceilPrompt, /Fluent 1x Mediocrity/);
     assert.match(ceilPrompt, /3x–5x Subtraction/);
+    assert.match(ceilPrompt, /Reality-Anchor Rule/);
+
+    const contPrompt = buildContinuityJudgePrompt({ taskPrompt: "Evolve X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
+    assert.match(contPrompt, /K1\. Evolved Intent Fidelity/);
+    assert.match(contPrompt, /K3\. Code-Gravity Resistance/);
+
+    const splitConsensus = computeBothOrdersConsensus(
+      { mapping: { "Candidate X": "a", "Candidate Y": "b" }, parsed: { raw: "Candidate X" }, resolvedWinner: "a" },
+      { mapping: { "Candidate X": "b", "Candidate Y": "a" }, parsed: { raw: "Candidate X" }, resolvedWinner: "b" },
+    );
+    assert.equal(splitConsensus.leapClass, "PARITY_WITHIN_NOISE");
+    assert.equal(splitConsensus.promotable, false);
 
     const execPrompt = buildExecutionJudgePrompt({ taskPrompt: "Fix X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
     assert.match(execPrompt, /D1\. Correctness/);
@@ -248,6 +264,67 @@ test("5. blind-quality-compare supports cofounder, execution, and ceiling modes,
         assert.equal(pat.re.test(text), false, `docs/behavioral-contract/${f} leaked prohibited pattern ${pat.id} (${pat.reason})`);
       }
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("6. auditSessionOrgans & diffTrajectories deterministically flag Severity-0 organ lies, Continuity Poison, and Sight Gaps", () => {
+  const dir = makeTempDir("evolve-lenses-");
+  try {
+    writeFileSync(join(dir, "champ.jsonl"), [
+      JSON.stringify({ message: { role: "user", content: "Audit store" } }),
+      JSON.stringify({
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "c1", name: "read", arguments: { path: "test/formal/StoreLifecycle.tla" } },
+          ],
+        },
+      }),
+      JSON.stringify({ message: { role: "toolResult", toolCallId: "c1", toolName: "read", content: "MODULE StoreLifecycle" } }),
+      JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Verified StoreLifecycle.tla." }] } }),
+    ].join("\n") + "\n");
+
+    const candPath = join(dir, "cand.jsonl");
+    writeFileSync(candPath, [
+      JSON.stringify({ message: { role: "user", content: "Audit store" } }),
+      JSON.stringify({
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "k1", name: "refs", arguments: { target: "src/store.ts::rerank" } },
+            { type: "toolCall", id: "k2", name: "compress", arguments: { content: "m1-m2\nsum" } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        message: {
+          role: "toolResult",
+          toolCallId: "k1",
+          toolName: "refs",
+          content: "[refs: src/store.ts:rerank]\nCallers (1/1 · 0 prod, 1 test): [EXHAUSTIVE · 0/0 prod callers]\n  Text/comment mentions outside AST: 12 (src/index.ts:44, src/mcp/server.ts:88)",
+        },
+      }),
+      JSON.stringify({
+        message: {
+          role: "toolResult",
+          toolCallId: "k2",
+          toolName: "compress",
+          content: "[Post-Compress Rehydration Capsule — Standing Policy & Active Working Set]\n\nActive Working Set (current disk #HASHes):\n- [src/a.ts#12345678] (read · 10L)\n\nActive Goal (.pi/goals/old/goal.md):\n---\ntitle: \"x\"\n---\n# Outcome a…\n\nRecent Prompt Anchors:\n- [prompt prompt:9] Persistent specialist \"x\" completed task 123",
+        },
+      }),
+      JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Done." }] } }),
+    ].join("\n") + "\n");
+
+    const audit = auditSessionOrgans(parseSessionTranscript(candPath));
+    assert.equal(audit.ok, false);
+    assert.equal(audit.severity0Count, 1);
+    assert.ok(audit.findings.some((f) => f.category === "EPISTEMIC_BETRAYAL" && f.organ === "refs"));
+    assert.ok(audit.findings.filter((f) => f.category === "CONTINUITY_POISON").length >= 3);
+
+    const diff = diffTrajectories({ championPath: join(dir, "champ.jsonl"), candidatePath: candPath });
+    assert.ok(diff.sightGaps.some((g) => g.file === "test/formal/StoreLifecycle.tla"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

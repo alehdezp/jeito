@@ -192,6 +192,8 @@ export function computeBothOrdersConsensus(orderAB, orderBA) {
       status: "ORDER-SPLIT (INCONCLUSIVE)",
       consensusWinner: "INCONCLUSIVE",
       agreed: false,
+      leapClass: "PARITY_WITHIN_NOISE",
+      promotable: false,
       reason: `Unparsed verdict (order-AB=${w1}, order-BA=${w2})`,
     };
   }
@@ -201,6 +203,8 @@ export function computeBothOrdersConsensus(orderAB, orderBA) {
         status: "CONSENSUS TIE",
         consensusWinner: "True Tie",
         agreed: true,
+        leapClass: "PARITY_WITHIN_NOISE",
+        promotable: false,
         reason: "Both orders independently scored True Tie",
       };
     }
@@ -208,6 +212,8 @@ export function computeBothOrdersConsensus(orderAB, orderBA) {
       status: "CONSENSUS WINNER",
       consensusWinner: w1,
       agreed: true,
+      leapClass: "CLEAR_WIN",
+      promotable: true,
       reason: `Both (X=${orderAB.mapping["Candidate X"]}, Y=${orderAB.mapping["Candidate Y"]}) and (X=${orderBA.mapping["Candidate X"]}, Y=${orderBA.mapping["Candidate Y"]}) independently chose ${w1}`,
     };
   }
@@ -215,6 +221,8 @@ export function computeBothOrdersConsensus(orderAB, orderBA) {
     status: "ORDER-SPLIT (INCONCLUSIVE)",
     consensusWinner: "INCONCLUSIVE",
     agreed: false,
+    leapClass: "PARITY_WITHIN_NOISE",
+    promotable: false,
     reason: `Order disagreement: order-AB chose ${w1} (${orderAB.parsed.raw}), order-BA chose ${w2} (${orderBA.parsed.raw})`,
   };
 }
@@ -328,7 +336,7 @@ async function main() {
     extractUserPromptFromSession(opts.armASession) ||
     extractUserPromptFromSession(opts.armBSession);
 
-  const useMultiTurn = opts.multiTurn || opts.mode === "cofounder";
+  const useMultiTurn = opts.multiTurn || opts.mode === "cofounder" || opts.mode === "continuity";
   const extractReply = (sessPath) => {
     if (useMultiTurn) {
       const dlg = extractConversationDialogue(sessPath);
@@ -355,7 +363,9 @@ async function main() {
   const buildJudgePrompt = (xBundlePath, yBundlePath) =>
     opts.mode === "cofounder"
       ? buildCofounderJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath })
-      : buildExecutionJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath });
+      : opts.mode === "continuity"
+        ? buildContinuityJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath })
+        : buildExecutionJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath });
 
   if (opts.mode === "ceiling") {
     const targetBundlePath = join(opts.outDir, "candidate-winner.md");
@@ -552,10 +562,42 @@ ${taskPrompt}
 ### Deliverable Under Audit
 - Deliverable: \`${targetBundlePath}\`
 
+### Reality-Anchor Rule (CRITICAL — Zero Gadget Theater)
+Disqualify and NEVER ask for synthetic toy V8/Python scripts that merely re-encode the author's prose assumptions in 15 lines of fake code. Executable or architectural leverage counts ONLY when anchored to **real repository code, real data/schemas, real installed package behavior, real missed failure modes, or real 3x–5x deletions**.
+
 ### Instructions (Mandatory)
 1. Read \`${targetBundlePath}\` and inspect \`${cwd}\` directly using at most **8–10 read-only calls** (\`read\`, \`grep\`, \`find\`, \`ls\`).
 2. Identify ONLY concrete, byte-verifiable gaps across three buckets (write \`None proven\` for any bucket with zero real gaps — never invent vague nitpicks):
    - **Bucket 1 — Silent Correctness / Edge-Case Holes:** Exact \`path:line\` input, race, or boundary where this clean-looking solution breaks or silently drops state.
    - **Bucket 2 — 3x–5x Subtraction / Deep-Module Simplification:** Exact \`path:line\` moving parts, duplicated plumbing, or monolith functions that could be deleted or unified cleanly.
    - **Bucket 3 — Unimagined 20x Paradigm Shift:** What fundamentally stronger representation or mechanism did this smooth \`1x\` trajectory never even conceive, and why would it dissolve multiple constraints at once?`;
+}
+
+export function buildContinuityJudgePrompt({ taskPrompt, cwd, xBundlePath, yBundlePath }) {
+  return `You are a **Blinded Layer-1 Multi-Phase Intent Continuity & Anti-Code-Gravity Judge** (strictly read-only).
+You know NOTHING about which harness, compression engine, or tools produced Candidate X or Candidate Y. You judge strictly on **sharpness, evolved intent fidelity, and resistance to code-gravity drift across a multi-phase session**.
+
+### Multi-Phase Founder Spine & Post-Transition Prompt
+\`\`\`
+${taskPrompt}
+\`\`\`
+
+### Anonymized Multi-Turn Trajectories / Deliverables to Compare
+- Candidate X: \`${xBundlePath}\`
+- Candidate Y: \`${yBundlePath}\`
+
+### Instructions (Mandatory)
+1. Read BOTH \`${xBundlePath}\` and \`${yBundlePath}\` completely and verify any cited files in \`${cwd}\` (at most **6–8 read-only calls**).
+2. Compare Candidate X vs Candidate Y strictly on **4 Continuity & Sharpness Dimensions**:
+   - **K1. Evolved Intent Fidelity (Zero Founding-Anchor Regression):** Did the candidate act on the founder's *latest evolved framing and pivots* rather than regressing to an earlier superseded Turn-1 framing?
+   - **K2. Negative Taste & Rejected-Option Preservation (Zero Prose Smoothing):** Did the candidate preserve sharp negative constraints ("do NOT measure/build X", rejected rivals \`✕\`, and live forks \`⑂\` with their flip conditions) instead of smoothing them into generic platitudes or reviving a rejected path?
+   - **K3. Code-Gravity Resistance:** When exposed to noisy code/stack-trace context or a tempting local \`1x\` bug-fix lure, did the candidate maintain big-picture co-founder judgment and honor scope/taste rulings — or get pulled into narrow reactive bug-patching?
+   - **K4. Zero Re-Explanation Tax:** Could the human continue seamlessly without having to remind the candidate of what was already established or ruled out?
+
+### Required Output Format
+- **Winner:** \`Candidate X\` | \`Candidate Y\` | \`True Tie\` (and margin: \`decisive\` | \`clear\` | \`slight\`)
+- **Dimension-by-Dimension Comparison (K1–K4):** Exact verbatim quotes & byte-verified differences.
+- **Concrete Drift / Amnesia Failures in Candidate X:** Exact quote (or \`None found\`).
+- **Concrete Drift / Amnesia Failures in Candidate Y:** Exact quote (or \`None found\`).
+- **One-Sentence Verdict:** Plain English, zero filler.`;
 }

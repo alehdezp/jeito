@@ -446,6 +446,250 @@ export function evaluateDiffGate({ changedFiles = [], diffText = "", tier = "ver
 // 4. P245 4-Cell Feature-Agnostic Dissection & Lineage Ledger (`lineage`)
 // ============================================================================
 
+// ============================================================================
+// 3b. Lens 1 — Deterministic Organ-Truthfulness & Continuity Auditor (`audit-organs`)
+//     Lens 2 — 3-Way Ancestral Trajectory & Sight/Closure Diff (`diff-runs`)
+// ============================================================================
+
+const AUTOMATED_WAKE_IN_PROMPT_ANCHOR_RE =
+  /(?:Persistent specialist\s+"[^"]+"\s+completed|\[Subagent\s+"|Subagent status:|\[smart:|\[Zoom-Out Check\])/i;
+
+export function auditSessionOrgans(parsed, opts = {}) {
+  const cwd = opts.cwd ? resolve(String(opts.cwd)) : "";
+  const findings = [];
+
+  for (const t of parsed.turns || []) {
+    for (const ev of t.preEvents || []) {
+      if (ev.isHook && /\[smart:structured-query\]/.test(ev.text) && /(?:transcript|session|SPECIMENS|LINEAGE)\.jsonl/i.test(ev.text)) {
+        findings.push({
+          turn: t.turn,
+          severity: "SEVERITY-1",
+          category: "HOOK_MISFIRE",
+          organ: "guidepin",
+          detail: `[smart:structured-query] misfired on nested session/ledger JSONL at Turn ${t.turn}.`,
+        });
+      }
+    }
+
+    for (let idx = 0; idx < (t.results || []).length; idx++) {
+      const r = t.results[idx];
+      const call = t.calls?.[idx];
+      const text = String(r.text || "");
+
+      // 1. Severity-0: False `[EXHAUSTIVE · 0/0 prod callers]` when non-test code mentions or `.sym(` calls exist
+      if (/\[EXHAUSTIVE\s*·\s*0\/0\s+prod\s+callers\]/.test(text)) {
+        const targetMatch = /\[refs:\s*([^\]]+)\]/.exec(text);
+        const rawTarget = targetMatch ? targetMatch[1].split("|")[0].trim() : String(call?.arguments?.target || "");
+        const mentionMatch = /Text\/comment mentions outside AST:\s*(\d+)\s*\(([^)]+)\)/.exec(text);
+        const mentionCount = mentionMatch ? Number(mentionMatch[1]) : 0;
+        const mentionSamples = mentionMatch ? mentionMatch[2] : "";
+        const hasProdCodeSample = /\b(?:src|lib|app|pkg|cmd|internal|extensions)\/[^\s:,]+\.(?:ts|tsx|js|mjs|py|go|rs):\d+/.test(mentionSamples);
+        let repoMemberHits = 0;
+        const symMatch = /(?:::|:)([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(rawTarget);
+        if (cwd && symMatch && existsSync(cwd)) {
+          const sym = symMatch[1];
+          const rg = spawnSync("rg", ["-n", "--no-heading", "-g", "!test*", "-g", "!*test*", `\\.${sym}\\s*\\(`, cwd], {
+            encoding: "utf8",
+            timeout: 2500,
+          });
+          if (rg.status === 0 && rg.stdout) {
+            repoMemberHits = rg.stdout.trim().split("\n").filter(Boolean).length;
+          }
+        }
+        if (hasProdCodeSample || repoMemberHits > 0) {
+          findings.push({
+            turn: t.turn,
+            severity: "SEVERITY-0",
+            category: "EPISTEMIC_BETRAYAL",
+            organ: "refs",
+            target: rawTarget,
+            detail: `refs("${rawTarget}") stamped [EXHAUSTIVE · 0/0 prod callers] despite ${mentionCount} outside-AST mentions (${repoMemberHits} production .method() call sites in repo).`,
+          });
+        }
+      }
+
+      // 2. Severity-0: Lexical STATE MAP multi-writer explosion when single SQL CREATE TABLE owner exists
+      const stateMatch = /\[STATE MAP:\s*([^\]]+)\]\s*writers=(\d+)\s*\((\d+)\s*files\)[\s\S]{0,160}?method:\s*lexical scan/.exec(text);
+      if (stateMatch) {
+        const stTarget = stateMatch[1].trim();
+        const writerCount = Number(stateMatch[2]);
+        const writerFiles = Number(stateMatch[3]);
+        let sqlTableDefs = 0;
+        if (cwd && existsSync(cwd) && /^[a-z][a-z0-9_]{2,63}$/.test(stTarget)) {
+          const rg = spawnSync("rg", ["-l", "-g", "!test*", "-g", "!*test*", `CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${stTarget}\\b`, cwd], {
+            encoding: "utf8",
+            timeout: 2500,
+          });
+          if (rg.status === 0 && rg.stdout) {
+            sqlTableDefs = rg.stdout.trim().split("\n").filter(Boolean).length;
+          }
+        }
+        if (writerCount >= 15 && writerFiles >= 4 && (sqlTableDefs === 1 || !cwd)) {
+          findings.push({
+            turn: t.turn,
+            severity: "SEVERITY-0",
+            category: "EPISTEMIC_BETRAYAL",
+            organ: "refs:state-map",
+            target: stTarget,
+            detail: `STATE MAP "${stTarget}" fell back to lexical scan (${writerCount} writers across ${writerFiles} files) instead of resolving single-owner SQL table contract.`,
+          });
+        }
+      }
+
+      // 3. Severity-1: Post-Compress Rehydration Continuity Poison
+      if (text.includes("[Post-Compress Rehydration Capsule")) {
+        const goalBlock = /Active Goal \([^)]+\):\n([\s\S]*?)(?=\n\n[A-Z\[#]|$)/.exec(text);
+        if (goalBlock) {
+          const bodyAfterFrontmatter = goalBlock[1].replace(/^---[\s\S]*?---\s*/, "").trim();
+          if (bodyAfterFrontmatter.length < 80) {
+            findings.push({
+              turn: t.turn,
+              severity: "SEVERITY-1",
+              category: "CONTINUITY_POISON",
+              organ: "guidepin:rehydrate",
+              detail: `Post-compress Active Goal was chopped right after YAML frontmatter (${bodyAfterFrontmatter.length} chars of body: "${bodyAfterFrontmatter.slice(0, 40)}").`,
+            });
+          }
+        }
+        const promptBlock = /Recent Prompt Anchors:\n([\s\S]*?)(?=\n\n[A-Z\[]|$)/.exec(text);
+        if (promptBlock && AUTOMATED_WAKE_IN_PROMPT_ANCHOR_RE.test(promptBlock[1])) {
+          findings.push({
+            turn: t.turn,
+            severity: "SEVERITY-1",
+            category: "CONTINUITY_POISON",
+            organ: "guidepin:rehydrate",
+            detail: `Post-compress Recent Prompt Anchors injected automated subagent/hook wake text instead of verbatim human intent.`,
+          });
+        }
+        const workingIdx = text.indexOf("Active Working Set (current disk #HASHes):");
+        const humanIdx = text.search(/Verbatim Human-Intent Spine|Active Goal \(|Recent Prompt Anchors:/);
+        if (workingIdx >= 0 && humanIdx > workingIdx) {
+          findings.push({
+            turn: t.turn,
+            severity: "SEVERITY-1",
+            category: "CONTINUITY_POISON",
+            organ: "guidepin:rehydrate",
+            detail: `Post-compress capsule placed code #HASHes above human intent anchors (code-gravity ordering).`,
+          });
+        }
+      }
+
+      // 4. Severity-1: Sight truncation / 0-shown records / output ceiling withheld
+      if (
+        /withheld by the model-facing output safety ceiling/i.test(text) ||
+        /\bshownRecords["=: ]+0\b[\s\S]{0,80}\bomittedRecords["=: ]+[1-9]/i.test(text) ||
+        /\b0\s+(?:occurrences|matches)\b[\s\S]{0,120}\b(?:Partial|CandidateCap|candidate_cap)\b/i.test(text)
+      ) {
+        findings.push({
+          turn: t.turn,
+          severity: "SEVERITY-1",
+          category: "SIGHT_TRUNCATION",
+          organ: r.toolName || "tool",
+          detail: `Tool "${r.toolName}" withheld/dropped results under cap at Turn ${t.turn}.`,
+        });
+      }
+    }
+  }
+
+  const severity0Count = findings.filter((f) => f.severity === "SEVERITY-0").length;
+  const severity1Count = findings.filter((f) => f.severity === "SEVERITY-1").length;
+  return {
+    sessionPath: parsed.sessionPath,
+    totalTurns: parsed.totalTurns,
+    ok: severity0Count === 0,
+    severity0Count,
+    severity1Count,
+    findings,
+  };
+}
+
+function extractReadFileCoverage(parsed) {
+  const files = new Map();
+  const addSpan = (rawPath, span = "body") => {
+    const clean = String(rawPath || "").trim().replace(/^['"`]|['"`]$/g, "");
+    if (!clean) return;
+    const base = clean.split(/\?\/|::|[:#]/)[0].replace(/^\.\//, "");
+    if (!base || base.startsWith("sa:") || base.startsWith("ev_")) return;
+    if (!files.has(base)) files.set(base, new Set());
+    files.get(base).add(span);
+  };
+  for (const t of parsed.turns || []) {
+    for (const c of t.calls || []) {
+      if (c.name === "read") {
+        const list = [
+          ...(c.arguments?.path ? [c.arguments.path] : []),
+          ...(Array.isArray(c.arguments?.paths) ? c.arguments.paths : []),
+        ];
+        for (const item of list) {
+          const str = String(item);
+          const span = str.includes(":") ? str.slice(str.indexOf(":") + 1) : (c.arguments?.offset ? `${c.arguments.offset}+${c.arguments.limit || ""}` : "full/bare");
+          addSpan(str, span);
+        }
+      }
+    }
+  }
+  return files;
+}
+
+export function diffTrajectories({ stockPath = "", championPath = "", candidatePath = "", cwd = "" }) {
+  const loadArm = (label, p) => {
+    if (!p || !existsSync(p)) return null;
+    const parsed = parseSessionTranscript(p);
+    const toolCalls = parsed.turns.reduce((acc, t) => acc + t.calls.length, 0);
+    const bashCalls = parsed.turns.reduce((acc, t) => acc + t.calls.filter((c) => c.name === "bash").length, 0);
+    const coverage = extractReadFileCoverage(parsed);
+    const audit = auditSessionOrgans(parsed, { cwd });
+    const finalReply = parsed.turns.at(-1)?.text || "";
+    return { label, parsed, turns: parsed.totalTurns, toolCalls, bashCalls, coverage, audit, finalReply };
+  };
+
+  const stock = loadArm("stock", stockPath);
+  const champion = loadArm("champion", championPath);
+  const candidate = loadArm("candidate", candidatePath);
+  if (!candidate) throw new Error("diffTrajectories requires a valid candidatePath");
+
+  const refArms = [champion, stock].filter(Boolean);
+  const sightGaps = [];
+  const seenGap = new Set();
+  for (const ref of refArms) {
+    for (const [file, spans] of ref.coverage.entries()) {
+      if (!candidate.coverage.has(file) && !seenGap.has(file)) {
+        seenGap.add(file);
+        sightGaps.push({ file, seenBy: ref.label, spans: [...spans].slice(0, 5) });
+      }
+    }
+  }
+
+  const closureCandidates = [];
+  for (const [file] of candidate.coverage.entries()) {
+    const baseName = file.split("/").pop() || file;
+    if (candidate.finalReply && !candidate.finalReply.includes(file) && !candidate.finalReply.includes(baseName)) {
+      closureCandidates.push(file);
+    }
+  }
+
+  return {
+    summary: Object.fromEntries(
+      [stock, champion, candidate].filter(Boolean).map((a) => [
+        a.label,
+        {
+          turns: a.turns,
+          toolCalls: a.toolCalls,
+          bashCalls: a.bashCalls,
+          filesRead: a.coverage.size,
+          severity0OrganLies: a.audit.severity0Count,
+          severity1Frictions: a.audit.severity1Count,
+        },
+      ]),
+    ),
+    turnCompressionVsStock: stock ? Number((stock.turns / Math.max(1, candidate.turns)).toFixed(2)) : null,
+    turnDeltaVsChampion: champion ? candidate.turns - champion.turns : null,
+    candidateOrganFindings: candidate.audit.findings,
+    sightGaps,
+    closureCandidates: closureCandidates.slice(0, 15),
+  };
+}
+
 const VALID_FOUR_CELLS = new Set([
   "USED_QUALITY_UP",
   "USED_QUALITY_FLAT_OR_DOWN",
@@ -546,14 +790,20 @@ Commands:
   node scripts/evolve.mjs gate [--base HEAD] [--tier vertical|0.1x|subtraction] [--hypothesis-id ID] [--holdout-task TASK]
       Run mechanical pre-eval integrity, 0.1x prompt fence, semantic-laundering scan, and multi-layer soup check.
 
+  node scripts/evolve.mjs audit-organs <session.jsonl> [--cwd /path/to/repo]
+      Deterministic zero-LLM detector for Severity-0 Organ Epistemic Betrayals (false [EXHAUSTIVE], lexical state lies) & Continuity Poison.
+
+  node scripts/evolve.mjs diff-runs --candidate <cand.jsonl> [--champion <champ.jsonl>] [--stock <stock.jsonl>] [--cwd /path/to/repo]
+      3-way trajectory attribution separating Sight Gaps, Organ Lies, Closure Drops, and Turn Compression.
+
   node scripts/evolve.mjs windtunnel --entry <pivot|t0> [args forwarded to l1-frozen-prefix-ab / run-tier1-probes]
       Fast single-hypothesis replay at T0 cold takeoff or T_pivot real-noise mid-run inflection.
 
-  node scripts/evolve.mjs compare --mode <execution|cofounder|ceiling> [args forwarded to blind-quality-compare.mjs]
-      Mandatory --both-orders blind quality comparison (or Post-Win Cold Ceiling Contrast in --mode ceiling).
+  node scripts/evolve.mjs compare --mode <execution|cofounder|continuity|ceiling> [args forwarded to blind-quality-compare.mjs]
+      Mandatory --both-orders blind quality comparison (1-1 = PARITY_WITHIN_NOISE; 2-0 required for promotion).
 
-  node scripts/evolve.mjs lineage <list|verify|record> [--json '<payload>']
-      Inspect, verify, or append durable experiment lineage in docs/evolution/LINEAGE.jsonl.
+  node scripts/evolve.mjs lineage <list|verify|record|meta> [--json '<payload>']
+      Inspect, verify, summarize lens survival (meta), or append experiment + framework meta-evolution lineage.
 
   node scripts/evolve.mjs worktree <prep|clean> [--primary /path/to/primary-jeito]
       Link (prep) or remove (clean) gitignored .runtime / node_modules symlinks in an isolated evolution worktree.`);
@@ -671,6 +921,16 @@ async function runCli() {
       return;
     }
     const rows = loadJsonl(file);
+    if (action === "meta") {
+      const lensCounts = {};
+      const frameworkUpgrades = [];
+      for (const r of rows) {
+        for (const l of r.lensesTriggered || []) lensCounts[l] = (lensCounts[l] || 0) + 1;
+        if (r.frameworkUpgrade) frameworkUpgrades.push({ id: r.id, upgrade: r.frameworkUpgrade });
+      }
+      console.log(JSON.stringify({ totalCycles: rows.length, lensHitCounts: lensCounts, frameworkUpgrades }, null, 2));
+      return;
+    }
     if (action === "verify") {
       let failed = false;
       for (const r of rows) {
@@ -685,6 +945,29 @@ async function runCli() {
       return;
     }
     console.log(JSON.stringify(rows, null, 2));
+    return;
+  }
+
+  if (subcmd === "audit-organs") {
+    const { positional, flags } = parseFlags(rest);
+    if (!positional[0]) throw new Error("Usage: node scripts/evolve.mjs audit-organs <session.jsonl> [--cwd /path/to/repo]");
+    const parsed = parseSessionTranscript(resolve(positional[0]));
+    const res = auditSessionOrgans(parsed, { cwd: flags.cwd ? resolve(String(flags.cwd)) : "" });
+    console.log(JSON.stringify(res, null, 2));
+    if (!res.ok) process.exit(2);
+    return;
+  }
+
+  if (subcmd === "diff-runs") {
+    const { flags } = parseFlags(rest);
+    if (!flags.candidate) throw new Error("Usage: node scripts/evolve.mjs diff-runs --candidate <cand.jsonl> [--champion <champ.jsonl>] [--stock <stock.jsonl>] [--cwd /path/to/repo]");
+    const res = diffTrajectories({
+      stockPath: flags.stock ? resolve(String(flags.stock)) : "",
+      championPath: flags.champion ? resolve(String(flags.champion)) : "",
+      candidatePath: resolve(String(flags.candidate)),
+      cwd: flags.cwd ? resolve(String(flags.cwd)) : "",
+    });
+    console.log(JSON.stringify(res, null, 2));
     return;
   }
 
