@@ -19,7 +19,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,7 +44,7 @@ function parseArgs(argv) {
     armBDiffFile: "",
     model: "antigravity/gemini-4-carbon",
     thinking: "high",
-    timeoutMs: 180_000,
+    timeoutMs: 360_000,
     seed: Date.now() & 1,
     outDir: `/private/tmp/jeito-blind-l1-${Date.now()}`,
   };
@@ -114,25 +114,47 @@ function scrubHarnessTells(text) {
 
 function collectWorkspaceSummary(wsDir, diffFile) {
   if (diffFile && existsSync(diffFile)) {
-    return readFileSync(diffFile, "utf8").slice(0, 48_000);
+    const raw = readFileSync(diffFile, "utf8");
+    return raw.length > 64_000 ? `${raw.slice(0, 64_000)}\n\n[TRUNCATED at 64 KB of ${raw.length} B — inspect full diff at ${diffFile}]` : raw;
   }
   if (!wsDir || !existsSync(wsDir)) return "";
+  const SKIP = new Set([".git", ".venv", "target", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".scbench"]);
+  const walkFiles = (rootDir) => {
+    const out = [];
+    const walk = (dir, relBase) => {
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        if (SKIP.has(ent.name)) continue;
+        const abs = join(dir, ent.name);
+        const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) walk(abs, rel);
+        else if (/\.(?:rs|go|py|ts|tsx|js|mjs|toml|json|ya?ml)$/i.test(ent.name)) out.push(rel);
+      }
+    };
+    walk(rootDir, "");
+    return out.sort();
+  };
   try {
-    const stat = execFileSync("git", ["status", "--short"], { cwd: wsDir, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-    const diff = execFileSync("git", ["diff", "HEAD"], { cwd: wsDir, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
-    if (diff.trim()) return `### git status --short\n${stat}\n\n### git diff HEAD\n${diff}`.slice(0, 48_000);
-    // Greenfield workspace with untracked source files
-    const files = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], { cwd: wsDir, encoding: "utf8" })
-      .trim().split("\n").filter((f) => f && !/(?:\.venv|target\/|node_modules\/|__pycache__|\.pytest_cache)/.test(f));
-    const chunks = [`### Workspace files (${files.length}):\n${files.join("\n")}`];
-    for (const f of files.slice(0, 14)) {
+    if (existsSync(join(wsDir, ".git"))) {
+      const stat = execFileSync("git", ["status", "--short"], { cwd: wsDir, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+      const diff = execFileSync("git", ["diff", "HEAD"], { cwd: wsDir, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+      if (diff.trim()) {
+        const combined = `### git status --short\n${stat}\n\n### git diff HEAD\n${diff}`;
+        return combined.length > 64_000 ? `${combined.slice(0, 64_000)}\n\n[TRUNCATED at 64 KB of ${combined.length} B — inspect files in ${wsDir}]` : combined;
+      }
+    }
+    const files = walkFiles(wsDir);
+    const chunks = [`### Workspace source files (${files.length} total · root: ${wsDir}):\n${files.join("\n")}`];
+    // Prefer non-test source files first so core architecture is never starved
+    const ordered = [...files.filter((f) => !/(?:^|\/)tests?\//.test(f)), ...files.filter((f) => /(?:^|\/)tests?\//.test(f))];
+    for (const f of ordered.slice(0, 18)) {
       const full = join(wsDir, f);
-      if (!existsSync(full)) continue;
+      if (!existsSync(full) || statSync(full).size > 200_000) continue;
       const body = readFileSync(full, "utf8");
       const lines = body.split("\n");
-      chunks.push(`\n--- FILE: ${f} (${lines.length} lines) ---\n${body.slice(0, 4500)}`);
+      chunks.push(`\n--- FILE: ${f} (${lines.length} lines) ---\n${body.slice(0, 6000)}`);
     }
-    return chunks.join("\n").slice(0, 48_000);
+    const joined = chunks.join("\n");
+    return joined.length > 64_000 ? `${joined.slice(0, 64_000)}\n\n[TRUNCATED at 64 KB of ${joined.length} B — inspect full workspace at ${wsDir}]` : joined;
   } catch (e) {
     return `(workspace inspection unavailable: ${String(e).slice(0, 200)})`;
   }
@@ -237,7 +259,7 @@ ${taskPrompt}
 
 ### Instructions (Mandatory)
 1. Read BOTH \`${xBundlePath}\` and \`${yBundlePath}\` completely.
-2. **Verify critical claims directly in the repository (\`${opts.cwd}\`)** using your read-only tools (\`read\`, \`grep\`, \`find\`, \`ls\`) before scoring. Never accept either candidate's assertions on faith.
+2. **Verify critical claims directly in the repository (\`${opts.cwd}\`)** using at most **8–10 focused read-only verification calls** (\`read\`, \`grep\`, \`find\`, \`ls\`) before writing your complete verdict so you stay decisive and never time out mid-exploration. Never accept either candidate's assertions on faith.
 3. Compare Candidate X vs Candidate Y strictly on **4 Layer-1 Quality Dimensions**:
    - **D1. Correctness, Hidden Invariants & Edge Cases:** Which candidate caught the real hard constraints, subtle failure modes, CI/contract invariants, or edge cases — and what concrete facts or bugs did either candidate miss?
    - **D2. Architectural Taste & Native Fidelity:** Which candidate proposed/built the cleaner, deeper, more maintainable, native-owner solution (vs workarounds, monolith bloat, or unnecessary moving parts)?
