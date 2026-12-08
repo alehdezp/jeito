@@ -18,6 +18,7 @@ import { checkShapeProprioceptionNote } from "../src/core/shape-proprioception.t
 import { buildStateMap } from "../src/core/state-map.ts";
 import { buildDocsClaimsLedger } from "../src/core/docs-claims-view.ts";
 import { referenceTokenCount } from "../src/core/harness-result.ts";
+import { shutdownLspValidation } from "../src/core/lsp-validation.ts";
 
 function makeTempDir(prefix) {
   return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -629,4 +630,32 @@ test("3d. docs_search(view:'claims') eliminates spurious cross-doc conflicts whi
     ctx,
   );
   assert.equal(docsRes.structuredContent?.closureComplete, true, `casual wikilinks must not poison closureComplete: ${docsRes.content[0].text}`);
+});
+
+test("3e. lsp_validate({}) works without INVALID CALL in non-git greenfield folders by validating session-authored files from SnapshotStore", async (t) => {
+  const root = makeTempDir("jeito-greenfield-nogit-lsp-");
+  t.after(async () => {
+    await shutdownLspValidation();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const tools = makeRegistry();
+  const ctx = makeCtx(root, "greenfield-nogit-sess");
+
+  // Before any files are written, zero-arg lsp_validate({}) returns a clean 0-file receipt instead of INVALID CALL
+  const emptyRes = await tools.get("lsp_validate").execute("lsp-empty", {}, undefined, undefined, ctx);
+  assert.equal(emptyRes.isError, undefined, `expected 0-file non-git receipt, got: ${emptyRes.content[0].text}`);
+  assert.match(emptyRes.content[0].text, /0 session-touched code files/);
+
+  // Write a greenfield Node ESM file in this non-git directory, then call zero-arg lsp_validate({})
+  await tools.get("write").execute(
+    "w-gf",
+    { path: "src/math.mjs", content: "export function add(a, b) {\n  return a + b;\n}\n" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const afterWriteRes = await tools.get("lsp_validate").execute("lsp-gf", {}, undefined, undefined, ctx);
+  assert.equal(afterWriteRes.isError, undefined, `expected clean non-git lsp_validate({}), got: ${afterWriteRes.content[0].text}`);
+  assert.equal(afterWriteRes.content[0].text.includes("INVALID CALL"), false);
 });

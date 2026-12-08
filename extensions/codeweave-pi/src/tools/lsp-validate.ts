@@ -7,6 +7,7 @@ import { resolveToolCwd } from "../core/path-resolve.ts";
 import { findActiveLabForPath, getLabStatus, resolveLabSessionId } from "../core/lab-workspace.ts";
 import { isSecretWorkspacePath } from "../core/redaction.ts";
 import { computeDigest, snapshots } from "../core/snapshot-store.ts";
+import { resolveSeenSessionId } from "../core/session-seen-ledger.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "../core/text-normalize.ts";
 import { findDirectImportersFast, findSiblingTestFile, isTestLikePath } from "../core/edges-footer.ts";
 import { graphCallers } from "../core/graph-primitives.ts";
@@ -138,6 +139,34 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
               );
             } else if (rawParams?.paths === undefined || (Array.isArray(rawParams?.paths) && rawParams.paths.length === 0)) {
               const emptyText = "LSP validation: 0 modified or untracked .ts/.tsx/.mts/.cts/.py/.rs/.go files found via git status.";
+              return {
+                content: [{ type: "text" as const, text: emptyText }],
+                details: {
+                  root: params.root ?? effectiveCwd,
+                  files: [],
+                  autoDiscovered: true,
+                  envelope: harnessEnvelope({ status: "success", summary: emptyText, next_actions: [], artifacts: [], diagnostics: [] }),
+                },
+                structuredContent: structuredLspResult([], "success"),
+              };
+            }
+          } else if (rawParams?.paths === undefined || (Array.isArray(rawParams?.paths) && rawParams.paths.length === 0)) {
+            const canonRoot = canonicalExistingPath(effectiveCwd);
+            const lspCheckableExts = /\.(?:ts|tsx|mts|cts|js|mjs|cjs|py|rs|go)$/i;
+            const sessionFiles = snapshots
+              .listSessionAuthored(resolveSeenSessionId(ctx))
+              .filter(p =>
+                (p === canonRoot || p.startsWith(`${canonRoot}/`))
+                && lspCheckableExts.test(p)
+                && existsSync(p)
+                && !isSecretWorkspacePath(p),
+              )
+              .slice(0, 100);
+            if (sessionFiles.length > 0) {
+              paths = sessionFiles;
+              normalizations.push(`auto-discovered ${sessionFiles.length} session-touched code file(s) in non-git workspace`);
+            } else {
+              const emptyText = "LSP validation (non-git workspace): 0 session-touched code files found yet; pass explicit paths if needed.";
               return {
                 content: [{ type: "text" as const, text: emptyText }],
                 details: {

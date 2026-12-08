@@ -303,6 +303,16 @@ export class SnapshotStore {
     return this.#sessionAuthored.get(key)?.has(canonicalPath) === true;
   }
 
+  listSessionAuthored(sessionId?: string): string[] {
+    const key = sessionId && sessionId.trim() ? sessionId.trim() : "__default__";
+    const primary = this.#sessionAuthored.get(key);
+    const fallback = key !== "__default__" ? this.#sessionAuthored.get("__default__") : undefined;
+    const out = new Set<string>();
+    if (primary) for (const p of primary) out.add(p);
+    if (fallback) for (const p of fallback) out.add(p);
+    return [...out];
+  }
+
   totalBytes(): number {
     let total = this.#authorityBytes;
     for (const history of this.#versions.values()) for (const snapshot of history) total += snapshot.byteLength ?? Buffer.byteLength(snapshot.text, "utf8");
