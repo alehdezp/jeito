@@ -940,14 +940,18 @@ export function buildEgoWrapperScript(
     `  ? __egoReturn.screenshotPath`,
     `  : (__egoReturn && typeof __egoReturn === "object" && typeof __egoReturn.screenshot === "string" ? __egoReturn.screenshot : undefined);`,
     `if (!__egoShot && __EGO_SCREENSHOT__ && page && typeof page.screenshot === "function") {`,
-    `  const __shotRes = typeof __EGO_SCREENSHOT__ === "string"`,
-    `    ? await page.screenshot({ path: __EGO_SCREENSHOT__ })`,
-    `    : await page.screenshot();`,
-    `  __egoShot = (typeof __shotRes === "string" && __shotRes)`,
-    `    ? __shotRes`,
-    `    : (typeof __EGO_SCREENSHOT__ === "string"`,
-    `        ? __EGO_SCREENSHOT__`,
-    `        : (__shotRes && typeof __shotRes === "object" && typeof __shotRes.path === "string" ? __shotRes.path : undefined));`,
+    `  const __targetShot = typeof __EGO_SCREENSHOT__ === "string" ? __EGO_SCREENSHOT__ : undefined;`,
+    `  const __shotRes = __targetShot ? await page.screenshot({ path: __targetShot }) : await page.screenshot();`,
+    `  if (typeof __shotRes === "string" && __shotRes) {`,
+    `    __egoShot = __shotRes;`,
+    `  } else if (__targetShot) {`,
+    `    if ((Buffer.isBuffer(__shotRes) || __shotRes instanceof Uint8Array) && __shotRes.length > 0) {`,
+    `      try { const __fs = await import("node:fs"); if (!__fs.existsSync(__targetShot)) __fs.writeFileSync(__targetShot, __shotRes); } catch {}`,
+    `    }`,
+    `    __egoShot = __targetShot;`,
+    `  } else if (__shotRes && typeof __shotRes === "object" && typeof __shotRes.path === "string") {`,
+    `    __egoShot = __shotRes.path;`,
+    `  }`,
     `}`,
     `const __egoPageErrors = await __egoCollectPageErrors(__egoTrackedPages.length > 0 ? __egoTrackedPages : (page ? [page] : []));`,
     `let __egoLiveUrl = null;`,
@@ -1013,7 +1017,9 @@ export async function runEgoBrowser(
     ? opts.serverName.trim()
     : saved.serverName;
   let screenshotOpt: boolean | string = opts.screenshot ?? false;
-  if (typeof screenshotOpt === "string") {
+  if (screenshotOpt === true) {
+    screenshotOpt = join(tmpdir(), `jeito-ego-shot-${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+  } else if (typeof screenshotOpt === "string") {
     const shotCheck = validateScreenshotPath(screenshotOpt, opts.cwd);
     if (!shotCheck.ok) {
       return {
