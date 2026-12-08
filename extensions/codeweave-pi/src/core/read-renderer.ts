@@ -1367,6 +1367,53 @@ async function finishPublicBatch(params: { cwd: string; paths: string[]; signal?
   if (!params.inCodemode && !explicitMaxBytes && groups.length > 1) {
     const initialText = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
     if (exceedsBatchCap(initialText)) {
+      // Fair sibling headroom: before outlining small (<=14 KB) bare sibling files in a multi-file
+      // batch, stream any oversized (>20 KB) explicit-range slice down so small bare siblings fit in full.
+      const smallBareSiblingBytes = groups.reduce((sum, g, idx) => {
+        if (
+          !selected[idx] ||
+          g.error ||
+          g.image ||
+          !g.prepared ||
+          g.preflight?.target.explicitSelector ||
+          g.preflight?.target.full ||
+          g.preflight?.target.raw
+        ) {
+          return sum;
+        }
+        const b = Buffer.byteLength(g.text, "utf8") + 2;
+        return b <= 14_336 ? sum + b : sum;
+      }, 0);
+      if (smallBareSiblingBytes > 0) {
+        const sliceCapBytes = Math.max(12_288, Math.min(22_528, maxBytes - smallBareSiblingBytes - 1_024));
+        const sliceCapTokens = Math.max(2_048, Math.floor(READ_TEXT_TOKENS * (sliceCapBytes / maxBytes)));
+        let curText = initialText;
+        for (let i = 0; i < groups.length && exceedsBatchCap(curText); i++) {
+          if (!selected[i]) continue;
+          const g = groups[i]!;
+          const prep = g.prepared;
+          if (
+            g.error ||
+            g.image ||
+            !prep?.authority ||
+            prep.raw ||
+            prep.summarized ||
+            !g.preflight?.target.explicitSelector ||
+            !(prep.intervals?.length)
+          ) {
+            continue;
+          }
+          if (Buffer.byteLength(g.text, "utf8") > sliceCapBytes) {
+            const streamed = streamSafeReadPrefix(prep, sliceCapTokens, sliceCapBytes);
+            if (streamed) {
+              g.prepared = streamed;
+              g.text = streamed.text;
+              g.overflowHint = undefined;
+              curText = publicBatchText(groups, selected, requested, groups.filter(group => group.error).length);
+            }
+          }
+        }
+      }
       const perRemainingReserve = 380;
       let usedBytes = 0;
       for (let index = 0; index < groups.length; index++) {

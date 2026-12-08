@@ -73,6 +73,17 @@ function selectSummaryLines(
 ): { visible: number[]; overflowSymbols: RenderableRangeEntry[] } {
   const selected = new Set<number>();
   for (let line = 1; line <= Math.min(4, totalLines); line++) selected.add(line);
+  const topLevelConstLines: number[] = [];
+  if (!isMarkdown) {
+    const TOP_CONST_RE = /^(?:export\s+)?(?:const|let|static)\s+[A-Za-z_$][\w$]*(?:\s*:[^=;\n]+)?\s*=/;
+    for (let idx = 0; idx < lines.length && topLevelConstLines.length < 28; idx++) {
+      const rawLine = lines[idx] ?? "";
+      if (TOP_CONST_RE.test(rawLine)) {
+        topLevelConstLines.push(idx + 1);
+        selected.add(idx + 1);
+      }
+    }
+  }
   let cappedEarly = false;
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
@@ -116,6 +127,13 @@ function selectSummaryLines(
 
   let approxChars = 0;
   for (const line of compact) approxChars += Math.min(512, (lines[line - 1] ?? "").length) + 12;
+  for (const cLine of topLevelConstLines) {
+    const len = Math.min(512, (lines[cLine - 1] ?? "").length) + 12;
+    if (!compact.has(cLine) && approxChars + len <= COMPACT_NUMBERED_CHAR_BUDGET) {
+      compact.add(cLine);
+      approxChars += len;
+    }
+  }
 
   const overflowSymbols: RenderableRangeEntry[] = [];
   const includeEnds = symbolEntries.length <= 95;

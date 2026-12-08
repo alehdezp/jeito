@@ -49,7 +49,7 @@ export function registerWriteTool(pi: ExtensionAPI): void {
     name: "write",
     label: "write",
     renderShell: "self",
-    description: "Create one new file or atomically create/overwrite a batch of sibling modules (`files: [{ path, content, overwrite? }, ...]`) in 1 turn — the counterpart to edit, which changes files in place. Supports optional `verify` (shell command) and `lsp: true` (runs once after all files land), plus zero-copy `fromFrame` transfer. Example: write({files:[{path:'src/schema.rs', content:'...'}, {path:'src/main.rs', content:'...'}], verify:'cargo check'}). Returned hashes describe the final bytes.",
+    description: "Create one new file or atomically create/overwrite a batch of sibling modules (`files: [{ path, content, overwrite? }, ...]`) in 1 turn — the counterpart to edit, which changes files in place (use write for new files or deliberate full rewrites; use edit for targeted changes to already observed source). Supports optional `verify` (shell command) and `lsp: true` (runs once after all files land), plus zero-copy `fromFrame` transfer. Example: write({files:[{path:'src/schema.rs', content:'...'}, {path:'src/main.rs', content:'...'}], verify:'cargo check'}). Returned hashes describe the final bytes.",
     parameters: writeParams,
     outputSchema: WRITE_OUTPUT_SCHEMA as any,
     renderCall: renderWriteCall,

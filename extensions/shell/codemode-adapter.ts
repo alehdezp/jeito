@@ -5566,11 +5566,30 @@ function shouldAppendQuickJsNodeBuiltinGuidance(executedCode: string, errorText:
   return /\bnode:[a-z0-9_/-]+/i.test(errorText) && QUICKJS_NODE_MODULE_ERR_RE.test(errorText);
 }
 
+const JEITO_PRELUDE_GLOBALS = new Set([
+  "all", "batch", "read", "grep", "find", "ls", "refs", "diff", "docs_search",
+  "edit", "write", "lsp_validate", "sh", "jobs", "fs", "git", "gh", "s", "s1",
+  "frames", "spill", "refactor", "probe", "verify", "tx", "world", "lab",
+  "ego", "ws", "visual", "web", "sessions", "intent", "lib", "store", "load",
+  "pack", "shape", "trace", "patch", "sql", "html",
+]);
+
+export function buildShadowedGlobalHint(errorText: string): string | undefined {
+  const headline = String(errorText ?? "").split("\n", 1)[0] ?? "";
+  const m = /\bTypeError:\s+([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)?\s+is not a function\b/.exec(headline);
+  const root = m?.[1];
+  if (!root || !JEITO_PRELUDE_GLOBALS.has(root)) return undefined;
+  const alt = root === "all" ? "Promise.all([...])" : `tools.${root}(...)`;
+  return `Hint: top-level binding '${root}' shadowed jeito's global '${root}' in the persistent V8 heap — rename the variable or call ${alt}.`;
+}
+
 function shouldAppendUnawaitedPromiseHint(executedCode: string, errorText: string): boolean {
   if (errorText.includes("Hint: receiver is an unawaited Promise")) return false;
   if (!PROMISE_METHOD_ERR_RE.test(errorText)) return false;
-  // If error explicitly reports a Promise receiver, always emit the hint
-  if (/\bPromise\b/.test(errorText) || /\[object Promise\]/.test(errorText)) return true;
+  const headline = errorText.split("\n", 1)[0] ?? "";
+  if (buildShadowedGlobalHint(headline)) return false;
+  // Check ONLY the error headline (never internal stack frames like `at new Promise (<anonymous>)` in node:inspector)
+  if (/\bPromise\b/.test(headline) || /\[object Promise\]/.test(headline)) return true;
   const asyncExprPattern = "(?:(?:spill|frames|tools|fs|s1|git|gh|graph|code|docs|verify|lib|web|delta)\\.[A-Za-z_$][\\w$]*|(?:read|grep|find|ls|refs|diff|sh|batch))\\s*\\(";
   // 1. Collect variables assigned from genuinely UNAWAITED async calls (not preceded by `await`)
   const unawaitedVars = new Set<string>();
@@ -5681,6 +5700,7 @@ function enrichCodemodeFailure(
   });
   const errorText = adjustedContent.filter((block: any) => block?.type === "text").map((block: any) => block?.text ?? "").join("\n");
   const wantsNodeHint = Boolean(options.isQuickJs) && shouldAppendQuickJsNodeBuiltinGuidance(executedCode, errorText);
+  const shadowedGlobalHint = buildShadowedGlobalHint(errorText);
   const wantsPromiseHint = shouldAppendUnawaitedPromiseHint(executedCode, errorText);
   const rawLiteralHint = buildRawLiteralEarlyCloseHint(executedCode, errorText);
   const wantsPlaywrightHint = shouldAppendPlaywrightTimeoutHint(executedCode, errorText);
@@ -5689,6 +5709,7 @@ function enrichCodemodeFailure(
   }
   const hints: string[] = [];
   if (wantsNodeHint) hints.push(QUICKJS_NODE_BUILTIN_GUIDANCE);
+  if (shadowedGlobalHint) hints.push(shadowedGlobalHint);
   if (wantsPromiseHint) hints.push(UNAWAITED_PROMISE_HINT);
   if (rawLiteralHint) hints.push(rawLiteralHint);
   if (wantsPlaywrightHint) hints.push(PLAYWRIGHT_TIMEOUT_HINT);
