@@ -487,17 +487,17 @@ function buildHighRiskTestsCandidate(
     if (hasMoney && hasPersistence) {
       text = [
         `[smart:high-risk-tests] Edited money/scaling & persistence logic (${filesLabel}) verified with literal tests only.`,
-        `Verify real end-to-end invariants & sibling consistency (Decimal midpoints, crash-reopen via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
+        `Verify real end-to-end invariants & sibling consistency (Decimal midpoints, crash-reopen via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater, and keep your final user wrap-up complete and self-contained.`,
       ].join("\n");
     } else if (hasMoney) {
       text = [
         `[smart:high-risk-tests] Edited money/scaling logic (${filesLabel}) verified with literal tests only.`,
-        `Verify real end-to-end invariants & sibling consistency (Decimal midpoints & rounding boundaries via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
+        `Verify real end-to-end invariants & sibling consistency (Decimal midpoints & rounding boundaries via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater, and keep your final user wrap-up complete and self-contained.`,
       ].join("\n");
     } else {
       text = [
         `[smart:high-risk-tests] Edited stateful persistence/concurrency logic (${filesLabel}) verified with literal tests only.`,
-        `Verify real end-to-end invariants & sibling consistency (crash-reopen, seq recovery & concurrency via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater.`,
+        `Verify real end-to-end invariants & sibling consistency (crash-reopen, seq recovery & concurrency via verify.perturb()/probe.fuzz()) — skip closing fuzz-count theater, and keep your final user wrap-up complete and self-contained.`,
       ].join("\n");
     }
   } else {
@@ -527,7 +527,7 @@ function buildHighRiskTestsCandidate(
           : "native boundary, rounding & crash-reopen property tests";
     text = [
       `[smart:high-risk-tests] Edited ${domainLabel} (${filesLabel}) verified with literal tests only.`,
-      `Verify real end-to-end invariants & sibling consistency (${nativeHint}) — skip closing fuzz-count theater.`,
+      `Verify real end-to-end invariants & sibling consistency (${nativeHint}) — skip closing fuzz-count theater, and keep your final user wrap-up complete and self-contained.`,
     ].join("\n");
   }
 

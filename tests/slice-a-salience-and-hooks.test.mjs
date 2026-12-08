@@ -113,10 +113,10 @@ test("Slice A1: config/SYSTEM.md & config/APPEND_SYSTEM.md have valid jeito_rev,
   const topSection = systemMd.split("\n").slice(0, 35).join("\n");
   assert.match(topSection, /Architecture-Order Reading/i);
   assert.match(topSection, /Empirical Native-First v0/i);
-  assert.match(topSection, /Multi-Wave Cohesion/i);
   assert.match(topSection, /Sideways Completeness/i);
-  assert.match(topSection, />600L/);
-  assert.match(topSection, /in-scope maintenance, never scope creep/i);
+  assert.match(topSection, /Deep-Module Cohesion/i);
+  assert.match(topSection, /shallow pass-through getters/i);
+  assert.match(topSection, /encapsulates real domain state or duplicated logic/i);
   assert.match(topSection, /Open Doubts & Unverified Seams/);
 
   // Clean STOP rule distinction (fixes arazu §3.1 collision)
