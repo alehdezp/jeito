@@ -101,8 +101,8 @@ async function runSingleStream(
   mockResponder?: (role: "inventor" | "skeptic", wave: number, prompt: string) => Promise<string> | string,
   peerRole: "inventor" | "skeptic" = "inventor",
   wave = 1,
-  reasoning: "low" | "medium" | "high" = "medium",
-  perWaveTimeoutMs = 24_000,
+  reasoning: "low" | "medium" | "high" = "low",
+  perWaveTimeoutMs = 42_000,
 ): Promise<string> {
   const lastUserPrompt = history.filter((h) => h.role === "user").at(-1)?.text ?? "";
   if (typeof mockResponder === "function") {
@@ -180,7 +180,7 @@ export async function executeIntentSpar(
     return { ok: false, error: "council.spar / intent.spar requires a non-empty question or design problem" };
   }
   const factualContext = String(obj.context ?? obj.facts ?? "").trim();
-  const reasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "medium";
+  const reasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "medium" : "low";
   const mockResponder = typeof (obj as any)._mockResponder === "function" ? (obj as any)._mockResponder : undefined;
   const spine = extractSessionIntentSpine(ctx);
   const seedPacket = [
@@ -231,6 +231,7 @@ export async function executeIntentSpar(
     inventorHistory: invHistory,
     skepticHistory: skepHistory,
   };
+  store.set(COUNCIL_STORE_KEY, rooms);
   store.set("__jeito_council_last_id__", id);
 
   return {
@@ -278,13 +279,16 @@ export async function executeIntentPoke(
   room.inventorHistory.push({ role: "user", text: pokeText });
   room.skepticHistory.push({ role: "user", text: pokeText });
 
+  const pokeReasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "low";
   const [invReply, skepReply] = await Promise.all([
-    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, room.inventorHistory, signal, mockResponder, "inventor", nextRound),
-    runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, room.skepticHistory, signal, mockResponder, "skeptic", nextRound),
+    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, room.inventorHistory, signal, mockResponder, "inventor", nextRound, pokeReasoning),
+    runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, room.skepticHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning),
   ]);
   room.inventorHistory.push({ role: "assistant", text: invReply });
   room.skepticHistory.push({ role: "assistant", text: skepReply });
   room.rounds = nextRound;
+  rooms[room.id] = room;
+  store.set(COUNCIL_STORE_KEY, rooms);
 
   return {
     ok: true,

@@ -54,7 +54,11 @@ test("2. extractSessionIntentSpine preserves chronological human prompts while f
 });
 
 test("3. council.spar / intent.spar runs 2-wave divergence + collision anchored to Intent Spine and supports persistent council.poke", async () => {
-  const store = new Map();
+  const backing = new Map();
+  const store = {
+    get: (k) => (backing.has(k) ? JSON.parse(backing.get(k)) : undefined),
+    set: (k, v) => { backing.set(k, JSON.stringify(v)); },
+  };
   const seenPrompts = [];
   const mockCtx = {
     sessionManager: {
