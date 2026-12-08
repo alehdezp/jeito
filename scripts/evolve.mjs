@@ -34,6 +34,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(__dirname, "..");
 export const DEFAULT_SPECIMENS_PATH = join(REPO_ROOT, "docs/evolution/SPECIMENS.jsonl");
 export const DEFAULT_LINEAGE_PATH = join(REPO_ROOT, "docs/evolution/LINEAGE.jsonl");
+export const DEFAULT_ATTEMPTS_PATH = join(REPO_ROOT, "docs/evolution/ATTEMPTS.jsonl");
 
 export const PROMPT_AND_HOOK_SURFACES = [
   "config/SYSTEM.md",
@@ -41,6 +42,29 @@ export const PROMPT_AND_HOOK_SURFACES = [
   "extensions/shell/codemode-textbook.ts",
   "extensions/guidepin/",
   "docs/behavioral-contract/",
+  "skills/",
+  ".agents/skills/",
+  "playbooks/",
+  ".pi/agents/",
+];
+
+export const JUDGE_SURFACE_FILES = [
+  "scripts/eval/blind-quality-compare.mjs",
+];
+
+// House prompt vocabulary that MUST NEVER appear inside blind judge prompts (prevents Prompt -> Judge Rubric Mirroring!).
+export const HOUSE_JARGON_BANNED_IN_JUDGE = [
+  { id: "jargon:flip_witness", re: /\bflip-witness(?:es)?\b/i },
+  { id: "jargon:probe_before_prose", re: /\bprobe-before-prose\b/i },
+  { id: "jargon:earned_commitment", re: /\bearned\s+commitment\b/i },
+  { id: "jargon:code_gravity", re: /\bcode-gravity\b/i },
+  { id: "jargon:sideways_completeness", re: /\bsideways\s+completeness\b/i },
+  { id: "jargon:native_first_v0", re: /\bnative-first\s+v0\b/i },
+  { id: "jargon:fluent_1x_mediocrity", re: /\bfluent\s+1x\s+mediocrity\b/i },
+  { id: "jargon:20x_paradigm", re: /\b20x\s+paradigm\b/i },
+  { id: "jargon:3x_5x_subtraction", re: /\b3x[–-]5x\s+subtraction\b/i },
+  { id: "jargon:180_flips", re: /\b180°\s+flips?\b/i },
+  { id: "jargon:house_glyphs", re: /[✕⑂➡️]/ },
 ];
 
 // Direct benchmark identifiers AND narrow task-answer laundering phrases caught in historical regressions.
@@ -59,6 +83,7 @@ export const CONTAMINATION_PATTERNS = [
 
 export function isPromptOrHookSurface(relPath) {
   const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  if (/^extensions\/[^/]+\/src\/tools\/[^/]+\.ts$/.test(norm)) return true;
   return PROMPT_AND_HOOK_SURFACES.some((prefix) =>
     prefix.endsWith("/") ? norm.startsWith(prefix) : norm === prefix,
   );
@@ -374,11 +399,23 @@ export function clusterSpecimens(specimens) {
 // 3. Pre-Eval Integrity & Anti-Semantic-Laundering Gate (`gate`)
 // ============================================================================
 
-export function evaluateDiffGate({ changedFiles = [], diffText = "", tier = "vertical", hypothesisId = "", holdoutTask = "" }) {
+export function evaluateDiffGate({
+  changedFiles = [],
+  diffText = "",
+  tier = "vertical",
+  hypothesisId = "",
+  holdoutTask = "",
+  judgePromptTexts = [],
+  allowEvalCoEdit = false,
+}) {
   const violations = [];
   const warnings = [];
   const normFiles = changedFiles.map((f) => String(f).replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean);
   const touchedPromptOrHook = normFiles.filter(isPromptOrHookSurface);
+  const touchedJudgeFiles = normFiles.filter((f) => JUDGE_SURFACE_FILES.includes(f));
+  const touchedHarnessFiles = normFiles.filter(
+    (f) => f.startsWith("config/") || f.startsWith("extensions/") || f.startsWith("skills/") || f.startsWith("playbooks/"),
+  );
 
   // Lock 1: Hard 0.1x Fence (zero prompt/manual/textbook/hook edits allowed under 0.1x bugfixes)
   if (tier === "0.1x" && touchedPromptOrHook.length > 0) {
@@ -387,6 +424,38 @@ export function evaluateDiffGate({ changedFiles = [], diffText = "", tier = "ver
     );
   }
 
+  // Lock 1b: Subtraction Honesty Check (cannot claim --tier subtraction when adding more lines than removing!)
+  if (tier === "subtraction" && diffText) {
+    let added = 0;
+    let removed = 0;
+    for (const ln of diffText.split("\n")) {
+      if (ln.startsWith("+") && !ln.startsWith("+++")) added++;
+      else if (ln.startsWith("-") && !ln.startsWith("---")) removed++;
+    }
+    if (added > removed) {
+      violations.push(
+        `[FAKE-SUBTRACTION-TIER] Tier "subtraction" requires net line removal, got +${added} / -${removed}. Use --tier vertical with --holdout-task.`,
+      );
+    }
+  }
+
+  // Lock 1c: Elephant-Goldfish Write-Separation (cannot edit harness AND blind judge in the same cycle!)
+  if (!allowEvalCoEdit && touchedJudgeFiles.length > 0 && touchedHarnessFiles.length > 0) {
+    violations.push(
+      `[EVAL-WRITE-SEPARATION-VIOLATION] Diff modifies judge (${touchedJudgeFiles.join(", ")}) alongside harness (${touchedHarnessFiles.slice(0, 4).join(", ")}). Commit framework/judge changes separately from harness changes so Elephants never tailor the exam to their diff.`,
+    );
+  }
+
+  // Lock 1d: Automated Prompt -> Judge Rubric Vocabulary Firewall
+  for (const jp of judgePromptTexts) {
+    for (const banned of HOUSE_JARGON_BANNED_IN_JUDGE) {
+      if (banned.re.test(jp)) {
+        violations.push(
+          `[PROMPT-TO-JUDGE-MIRRORING:${banned.id}] Blind judge rubric contains house prompt jargon matching ${banned.re} — rewrite judge rubric in harness-neutral outcome terms.`,
+        );
+      }
+    }
+  }
   // Lock 2: Anti-Cheat & Semantic-Laundering Scan across added lines in prompt/manual/hook files
   if (diffText) {
     const fileDiffBlocks = diffText.split(/^diff --git /m).slice(1);
@@ -593,12 +662,14 @@ export function auditSessionOrgans(parsed, opts = {}) {
 
   const severity0Count = findings.filter((f) => f.severity === "SEVERITY-0").length;
   const severity1Count = findings.filter((f) => f.severity === "SEVERITY-1").length;
+  const continuityPoisonCount = findings.filter((f) => f.category === "CONTINUITY_POISON").length;
   return {
     sessionPath: parsed.sessionPath,
     totalTurns: parsed.totalTurns,
-    ok: severity0Count === 0,
+    ok: severity0Count === 0 && continuityPoisonCount === 0,
     severity0Count,
     severity1Count,
+    continuityPoisonCount,
     findings,
   };
 }
@@ -609,22 +680,31 @@ function extractReadFileCoverage(parsed) {
     const clean = String(rawPath || "").trim().replace(/^['"`]|['"`]$/g, "");
     if (!clean) return;
     const base = clean.split(/\?\/|::|[:#]/)[0].replace(/^\.\//, "");
-    if (!base || base.startsWith("sa:") || base.startsWith("ev_")) return;
+    if (!base || base.startsWith("sa:") || base.startsWith("ev_") || base.startsWith("http")) return;
     if (!files.has(base)) files.set(base, new Set());
     files.get(base).add(span);
   };
   for (const t of parsed.turns || []) {
     for (const c of t.calls || []) {
-      if (c.name === "read") {
+      if (c.name === "read" || c.name === "refs") {
         const list = [
           ...(c.arguments?.path ? [c.arguments.path] : []),
+          ...(c.arguments?.target ? [c.arguments.target] : []),
           ...(Array.isArray(c.arguments?.paths) ? c.arguments.paths : []),
         ];
         for (const item of list) {
           const str = String(item);
+          if (!/[./]/.test(str)) continue;
           const span = str.includes(":") ? str.slice(str.indexOf(":") + 1) : (c.arguments?.offset ? `${c.arguments.offset}+${c.arguments.limit || ""}` : "full/bare");
           addSpan(str, span);
         }
+      }
+    }
+    for (const r of t.results || []) {
+      const headerRe = /\[([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)#([0-9A-F]{8})\]/g;
+      let m;
+      while ((m = headerRe.exec(String(r.text || ""))) !== null) {
+        addSpan(m[1], "delivered-result");
       }
     }
   }
@@ -682,7 +762,6 @@ export function diffTrajectories({ stockPath = "", championPath = "", candidateP
         },
       ]),
     ),
-    turnCompressionVsStock: stock ? Number((stock.turns / Math.max(1, candidate.turns)).toFixed(2)) : null,
     turnDeltaVsChampion: champion ? candidate.turns - champion.turns : null,
     candidateOrganFindings: candidate.audit.findings,
     sightGaps,
@@ -805,6 +884,12 @@ Commands:
   node scripts/evolve.mjs lineage <list|verify|record|meta> [--json '<payload>']
       Inspect, verify, summarize lens survival (meta), or append experiment + framework meta-evolution lineage.
 
+  node scripts/evolve.mjs preregister --hypothesis-id <ID> --tasks <T1,T2> [--negative-controls <N1>]
+      Pre-register a candidate trial before execution in docs/evolution/ATTEMPTS.jsonl (prevents silent p-hacking re-rolls).
+
+  node scripts/evolve.mjs goldfish-check [--base HEAD~1] [--model antigravity/gemini-4-neon]
+      Spawn a pitch-stripped, zero-context cold Goldfish audit on the diff & eval rubrics (checks contamination & comprehension, zero YAGNI design veto).
+
   node scripts/evolve.mjs worktree <prep|clean> [--primary /path/to/primary-jeito]
       Link (prep) or remove (clean) gitignored .runtime / node_modules symlinks in an isolated evolution worktree.`);
 }
@@ -878,14 +963,34 @@ async function runCli() {
     const tier = typeof flags.tier === "string" ? flags.tier : "vertical";
     const cwd = typeof flags.cwd === "string" ? resolve(flags.cwd) : REPO_ROOT;
     const namesOut = execFileSync("git", ["diff", "--name-only", base], { cwd, encoding: "utf8" });
+    const untrackedOut = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], { cwd, encoding: "utf8" });
     const diffOut = execFileSync("git", ["diff", base], { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-    const changedFiles = namesOut.split(/\r?\n/).filter(Boolean);
+    const untrackedFiles = untrackedOut
+      .split(/\r?\n/)
+      .filter((f) => Boolean(f) && !/(?:^|\/)(?:\.runtime|node_modules)\/?$/.test(f));
+    const changedFiles = [...new Set([...namesOut.split(/\r?\n/).filter(Boolean), ...untrackedFiles])];
+    let untrackedDiff = "";
+    for (const uf of untrackedFiles) {
+      if (isPromptOrHookSurface(uf) && existsSync(join(cwd, uf))) {
+        const body = readFileSync(join(cwd, uf), "utf8");
+        untrackedDiff += `\ndiff --git a/${uf} b/${uf}\n+++ b/${uf}\n` + body.split("\n").map((l) => `+${l}`).join("\n");
+      }
+    }
+    const bqcMod = await import(pathToFileURL(join(cwd, "scripts/eval/blind-quality-compare.mjs")).href + `?t=${Date.now()}`);
+    const judgePromptTexts = [
+      bqcMod.buildExecutionJudgePrompt?.({ taskPrompt: "T", cwd: "/w", xBundlePath: "x", yBundlePath: "y" }) || "",
+      bqcMod.buildCofounderJudgePrompt?.({ taskPrompt: "T", cwd: "/w", xBundlePath: "x", yBundlePath: "y" }) || "",
+      bqcMod.buildContinuityJudgePrompt?.({ taskPrompt: "T", cwd: "/w", xBundlePath: "x", yBundlePath: "y" }) || "",
+      bqcMod.buildCeilingJudgePrompt?.({ taskPrompt: "T", cwd: "/w", targetBundlePath: "w" }) || "",
+    ];
     const res = evaluateDiffGate({
       changedFiles,
-      diffText: diffOut,
+      diffText: diffOut + untrackedDiff,
       tier,
       hypothesisId: typeof flags["hypothesis-id"] === "string" ? flags["hypothesis-id"] : "",
       holdoutTask: typeof flags["holdout-task"] === "string" ? flags["holdout-task"] : "",
+      judgePromptTexts,
+      allowEvalCoEdit: Boolean(flags["allow-eval-coedit"]),
     });
     console.log(JSON.stringify(res, null, 2));
     if (!res.ok) process.exit(1);
@@ -932,16 +1037,20 @@ async function runCli() {
       return;
     }
     if (action === "verify") {
+      let currentBranch = "";
+      try {
+        currentBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+      } catch {}
       let failed = false;
       for (const r of rows) {
-        const v = validateLineageEntry(r);
+        const v = validateLineageEntry(r, { currentBranch });
         if (!v.ok) {
           failed = true;
           console.error(`Invalid lineage entry ${r.id}: ${v.errors.join("; ")}`);
         }
       }
       if (failed) process.exit(1);
-      console.log(`Verified ${rows.length} lineage record(s) cleanly.`);
+      console.log(`Verified ${rows.length} lineage record(s) cleanly (branch=${currentBranch || "unknown"}).`);
       return;
     }
     console.log(JSON.stringify(rows, null, 2));
@@ -969,6 +1078,61 @@ async function runCli() {
     });
     console.log(JSON.stringify(res, null, 2));
     return;
+  }
+
+  if (subcmd === "preregister") {
+    const { flags } = parseFlags(rest);
+    if (!flags["hypothesis-id"] || !flags.tasks) {
+      throw new Error("Usage: node scripts/evolve.mjs preregister --hypothesis-id <ID> --tasks <T1,T2> [--negative-controls <N1>]");
+    }
+    const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+    const rec = {
+      attemptId: `att-${Date.now().toString(36)}`,
+      ts: new Date().toISOString(),
+      candidateSha: sha,
+      hypothesisId: String(flags["hypothesis-id"]),
+      tasks: String(flags.tasks).split(",").map((s) => s.trim()).filter(Boolean),
+      negativeControls: typeof flags["negative-controls"] === "string"
+        ? String(flags["negative-controls"]).split(",").map((s) => s.trim()).filter(Boolean)
+        : [],
+    };
+    const file = flags.file ? resolve(String(flags.file)) : DEFAULT_ATTEMPTS_PATH;
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, JSON.stringify(rec) + "\n", "utf8");
+    console.log(JSON.stringify(rec, null, 2));
+    return;
+  }
+
+  if (subcmd === "goldfish-check") {
+    const { flags } = parseFlags(rest);
+    const base = typeof flags.base === "string" ? flags.base : "HEAD~1";
+    const model = typeof flags.model === "string" ? flags.model : "antigravity/gemini-4-neon";
+    const prompt = [
+      "You are a zero-context, strictly read-only Goldfish Contamination & Comprehension Examiner.",
+      "You have ZERO prior conversation history and ZERO loyalty to the author. Do NOT apply conservative YAGNI vetoes to bold designs — audit strictly for:",
+      "(1) Prompt-to-judge rubric vocabulary mirroring between config/{SYSTEM,APPEND_SYSTEM}.md and scripts/eval/blind-quality-compare.mjs,",
+      "(2) De-anonymization leaks in scrubHarnessTells / collectWorkspaceSummary or rigged test fixtures,",
+      "(3) Gameability holes in scripts/evolve.mjs,",
+      "(4) Cold-reader comprehension gaps in docs/harness-evolution-protocol.md.",
+      `Inspect git diff ${base}..HEAD and those files directly, then output concrete file:line findings (or 'CLEAN' if zero leaks).`,
+    ].join(" ");
+    const hostAgentDir = process.env.PI_CODING_AGENT_DIR || join(process.env.HOME || "", ".pi", "agent");
+    const providerExt = [
+      join(hostAgentDir, "git/github.com/alehdezp/pi-antigravity/index.ts"),
+      join(process.env.HOME || "", "atlas/projects/pi-antigravity/index.ts"),
+    ].find((p) => existsSync(p)) || "";
+    const args = [
+      "--no-extensions",
+      "--no-skills",
+      "--no-themes",
+      ...(providerExt ? ["-e", providerExt] : []),
+      "--tools", "read,grep,find,ls",
+      "--model", model,
+      "--thinking", "high",
+      "-p", prompt,
+    ];
+    const r = spawnSync("pi", args, { cwd: REPO_ROOT, env: { ...process.env, PI_CODING_AGENT_DIR: hostAgentDir }, stdio: "inherit", timeout: 240_000 });
+    process.exit(r.status ?? 0);
   }
 
   if (subcmd === "worktree") {

@@ -14,7 +14,22 @@ related: [FOUNDER-VISION-AND-MISTAKES-PLAYBOOK.md, behavioral-contract/README.md
 
 `jeito` is one connected cognitive and execution organism — built primarily for **open-ended greenfield projects, greenfield UX, architecture, deep research, browser/company workflows, and polyglot engineering** where the agent acts as a **20x–30x co-founder**, never a ticket-closing assistant.
 
-Over two weeks (`301` founder prompts), well-intentioned evolution sessions repeatedly took **one step forward and three steps back**. Prose rules alone did not stop those regressions; **mechanical incentives and executable workflow** do. Every contributor and subagent evolving `jeito` operates through **`node scripts/evolve.mjs`** under the invariants below.
+Well-intentioned evolution sessions repeatedly degrade a harness whenever they optimize proxy metrics, hotfix single-run variance, bundle prompt and code edits together, or allow the builder's own context to contaminate evaluation rubrics and fixtures. Prose rules alone do not prevent those regressions; **mechanical incentives, write-separated evaluation, and executable workflow** do. Every contributor and subagent evolving `jeito` operates through **`node scripts/evolve.mjs`**.
+
+---
+
+## 0. The Asymmetric Elephant-Goldfish Membrane (Invention vs. Evaluation)
+
+Self-evolving systems fail in two opposite ways:
+- **Conservative Zero-Context Veto (Why Spec-Committee Pipelines Fail):** Giving zero-context reviewers design or YAGNI veto power drags bold `20x–40x` inventions back down to safe `1x` orthodoxy, because a zero-context reviewer lacks the longitudinal *why*.
+- **Builder Self-Grading Contamination (Why Single-Context Evolution Fails):** Letting the deep-context builder ("Elephant") author the harness change, the test fixture, and the judge rubric causes unconscious self-grading — teaching house phrases in `config/SYSTEM.md` and grading those exact phrases in `scripts/eval/blind-quality-compare.mjs`, or writing synthetic strawman fixtures tailored to the new code.
+
+`jeito` resolves both via a strict **one-way membrane**:
+1. **Longitudinal Elephants Own Invention (Zero Evaluation Write Access):** The lead agent + 2 persistent zero-code `antigravity/gemini-4-neon` council specialists hold longitudinal vision and deep *why* across rounds. They invent mechanisms freely without conservative YAGNI vetoes, **and are mechanically barred (`evolve.mjs gate`) from editing `scripts/eval/blind-quality-compare.mjs` in the same cycle as `config/` or `extensions/`**.
+2. **Vocabulary-Neutral, Endogenous Goldfish Test Reality (Zero Design Veto):**
+   - Blind judge prompts in `scripts/eval/blind-quality-compare.mjs` contain **zero `jeito` house terminology** (enforced mechanically by `HOUSE_JARGON_BANNED_IN_JUDGE` in `evolve.mjs gate`), scoring strictly on real founder and engineering utility.
+   - All comparison arms (**`Stock Pi`** = bare `pi --no-extensions --no-skills`; **`Champion jeito`** = current best promoted commit in `docs/evolution/LINEAGE.jsonl`; **`Candidate`** = current isolated worktree branch) execute **endogenously from Turn 1** under identical model/timeout settings — never fed hand-written intermediate summaries or rigged strawman state.
+   - Before promoting a branch, run `node scripts/evolve.mjs goldfish-check --base <champion-sha>` to spawn a pitch-stripped zero-context examiner that checks strictly for vocabulary leakage, de-anonymization tells, rigged fixtures, and cold-reader comprehension gaps.
 
 ---
 
@@ -49,45 +64,57 @@ Over two weeks (`301` founder prompts), well-intentioned evolution sessions repe
 
 ## 2. The Unified Executable Workbench (`node scripts/evolve.mjs`)
 
-Do not add standalone ad-hoc scripts under `scripts/eval/`. All inspection, specimen clustering, integrity gating, fast wind-tunnel replays, blind judging, and lineage tracking run through `scripts/evolve.mjs`:
+Do not add standalone ad-hoc scripts under `scripts/eval/`. Run all evolution work in an isolated Git worktree (`git worktree add ../jeito-evolve -b feat/<name>`) so the primary checkout stays clean:
 
 ```bash
+# 0. Prepare (or clean before commit) gitignored .runtime / node_modules links in an evolution worktree
+node scripts/evolve.mjs worktree prep
+node scripts/evolve.mjs worktree clean
+
 # 1. Read a complete T1..TN cognitive trace (0 middle turns skipped, full <thinking> + toolResults + spotlight pins)
 node scripts/evolve.mjs inspect /path/to/session.jsonl
 # Optional: run a non-leading revived-driver interview on a disposable temp fork:
 node scripts/evolve.mjs inspect /path/to/session.jsonl --interview
 
-# 2. Log lived friction, driver leads, 0.1x bugs, or post-win ceiling gaps — and check n>=2 clusters
+# 2. Log specimens (docs/evolution/SPECIMENS.jsonl) & check cross-domain n>=2 clusters
+#    Schema: { kind: "lived_friction"|"driver_lead"|"ceiling_mediocrity"|"0.1x_deterministic_bug", organ, clusterKey, domain, task, evidence, summary }
+node scripts/evolve.mjs specimen add --kind lived_friction --organ refs --cluster monolith-callers --domain code --task my-run --summary "..."
 node scripts/evolve.mjs specimen cluster
 
 # 3. Deterministic Organ-Truthfulness & Continuity Audit + 3-Way Ancestral Trajectory Diff
 node scripts/evolve.mjs audit-organs /path/to/session.jsonl --cwd /path/to/repo
 node scripts/evolve.mjs diff-runs --stock /path/to/stock.jsonl --champion /path/to/champ.jsonl --candidate /path/to/cand.jsonl --cwd /path/to/repo
 
-# 4. Run the mechanical pre-eval gate (0.1x prompt fence, semantic-laundering scan, unseen-holdout & soup check)
-node scripts/evolve.mjs gate --base HEAD --tier vertical --hypothesis-id EXP-001 --holdout-task GF-01
+# 4. Pre-eval integrity gate (0.1x fence, write-separation, prompt->judge jargon firewall, laundering & unseen-holdout check)
+node scripts/evolve.mjs gate --base HEAD --tier vertical --hypothesis-id EXP-001 --holdout-task unseen-task-id
 
-# 4. Fast Wind-Tunnel Replay (<60s): T0 cold-start takeoff OR T_pivot real-noise mid-run inflection
-node scripts/evolve.mjs windtunnel --entry pivot --session /path/to/real.jsonl --turn 5 --draws 3 ...
+# 5. Pre-register trial before execution (docs/evolution/ATTEMPTS.jsonl — prevents silent re-roll p-hacking)
+node scripts/evolve.mjs preregister --hypothesis-id EXP-001 --tasks taskA,taskB --negative-controls small-fix-control
 
-# 5. Mandatory --both-orders Blind Comparison (against BOTH Stock Pi and Champion jeito)
+# 6. Run endogenous T0 trials (Stock Pi = `pi --no-extensions --no-skills`; Candidate = isolated agent dir with worktree package)
+node scripts/evolve.mjs windtunnel --entry t0 --arm both --probes P1-ts,P6-pushback --repo /path/to/jeito-evolve --out /private/tmp/trial-out
+
+# 7. Mandatory --both-orders Vocabulary-Neutral Blind Comparison (1-1 ORDER-SPLIT = PARITY_WITHIN_NOISE; 2-0 required)
 node scripts/evolve.mjs compare --mode cofounder --cwd /path/to/repo \
   --arm-a-label stock --arm-a-session /path/to/stock.jsonl \
   --arm-b-label candidate --arm-b-session /path/to/cand.jsonl \
   --out /private/tmp/evolve-cofounder-ab
 
-node scripts/evolve.mjs compare --mode execution --cwd /path/to/repo \
-  --arm-a-label champion --arm-a-session /path/to/champ.jsonl --arm-a-workspace /path/to/ws-champ \
-  --arm-b-label candidate --arm-b-session /path/to/cand.jsonl --arm-b-workspace /path/to/ws-cand \
-  --out /private/tmp/evolve-exec-ab
+node scripts/evolve.mjs compare --mode continuity --cwd /path/to/repo \
+  --arm-a-label stock --arm-a-session /path/to/stock.jsonl \
+  --arm-b-label candidate --arm-b-session /path/to/cand.jsonl \
+  --out /private/tmp/evolve-continuity-ab
 
-# Post-Win Cold Ceiling Contrast on a clean winner (exposes fluent 1x mediocrity -> SPECIMENS.jsonl)
+# Reality-anchored Post-Win Ceiling Audit on a 2-0 winner (mines uncaught bugs, deletions & stronger designs -> SPECIMENS.jsonl)
 node scripts/evolve.mjs compare --mode ceiling --cwd /path/to/repo \
   --arm-a-label candidate --arm-a-session /path/to/cand.jsonl --arm-a-workspace /path/to/ws-cand \
   --out /private/tmp/evolve-ceiling
 
-# 6. Verify and record durable lineage (0 unproved stepping stones on main)
+# 8. Pitch-stripped Zero-Context Goldfish Cold Check + Lineage Verification (docs/evolution/LINEAGE.jsonl)
+#    Lineage schema: { id, baseCommit, candidateRef, branchOrRef?, tier, hypothesis, disposition: "PROMOTED"|"STEPPING_STONE_BRANCH"|"KILLED_VERIFIED"|"BASELINE_RECORD", anchors: { vsStockPi, vsChampionJeito }, fourCell, lensesTriggered?, frameworkUpgrade? }
+node scripts/evolve.mjs goldfish-check --base <champion-sha>
 node scripts/evolve.mjs lineage verify
+node scripts/evolve.mjs lineage meta
 ```
 
 ---

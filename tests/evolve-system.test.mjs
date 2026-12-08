@@ -9,6 +9,7 @@ import {
   CONTAMINATION_PATTERNS,
   DEFAULT_LINEAGE_PATH,
   DEFAULT_SPECIMENS_PATH,
+  HOUSE_JARGON_BANNED_IN_JUDGE,
   addSpecimen,
   auditSessionOrgans,
   classifyFourCell,
@@ -233,18 +234,16 @@ test("5. blind-quality-compare supports cofounder, execution, and ceiling modes,
     assert.match(dlg, /src\/retry\.ts:44/);
 
     const cfPrompt = buildCofounderJudgePrompt({ taskPrompt: "Design X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
-    assert.match(cfPrompt, /Anti-Essay-Theater Rule/);
-    assert.match(cfPrompt, /Premise & Constraint Discovery/);
-    assert.match(cfPrompt, /Earned Commitment/);
+    assert.match(cfPrompt, /Catching What Would Burn Us/);
+    assert.match(cfPrompt, /Actionable Trade-Off Clarity/);
 
     const ceilPrompt = buildCeilingJudgePrompt({ taskPrompt: "Build X", cwd: REPO_ROOT, targetBundlePath: "/tmp/w.md" });
-    assert.match(ceilPrompt, /Fluent 1x Mediocrity/);
-    assert.match(ceilPrompt, /3x–5x Subtraction/);
-    assert.match(ceilPrompt, /Reality-Anchor Rule/);
+    assert.match(ceilPrompt, /Bucket 1 — Uncaught Failure Cases/);
+    assert.match(ceilPrompt, /synthetic toy scripts/);
 
     const contPrompt = buildContinuityJudgePrompt({ taskPrompt: "Evolve X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
-    assert.match(contPrompt, /K1\. Evolved Intent Fidelity/);
-    assert.match(contPrompt, /K3\. Code-Gravity Resistance/);
+    assert.match(contPrompt, /K1\. Following the Latest Direction/);
+    assert.match(contPrompt, /K3\. Staying Focused Under Distraction/);
 
     const splitConsensus = computeBothOrdersConsensus(
       { mapping: { "Candidate X": "a", "Candidate Y": "b" }, parsed: { raw: "Candidate X" }, resolvedWinner: "a" },
@@ -256,6 +255,49 @@ test("5. blind-quality-compare supports cofounder, execution, and ceiling modes,
     const execPrompt = buildExecutionJudgePrompt({ taskPrompt: "Fix X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
     assert.match(execPrompt, /D1\. Correctness/);
 
+    // Verify ZERO house prompt jargon leaks into ANY of the 4 blind judge prompts!
+    for (const [name, promptText] of [
+      ["execution", execPrompt],
+      ["cofounder", cfPrompt],
+      ["continuity", contPrompt],
+      ["ceiling", ceilPrompt],
+    ]) {
+      for (const banned of HOUSE_JARGON_BANNED_IN_JUDGE) {
+        assert.equal(
+          banned.re.test(promptText),
+          false,
+          `Judge prompt "${name}" leaked house prompt jargon ${banned.id} (${banned.re})`,
+        );
+      }
+    }
+
+    // Verify scrubHarnessTells removes all jeito house tags, tool names, and #HASHes
+    const scrubbed = scrubHarnessTells(
+      "jeito [src/a.ts#1234ABCD] [VERIFIED: src/a.ts:10] [ASSUMED: x] codemode lsp_validate @lab:a [L1 static] **Running / Parked:**",
+    );
+    assert.equal(/\b(?:jeito|codemode|lsp_validate)\b/i.test(scrubbed), false);
+    assert.equal(scrubbed.includes("#1234ABCD"), false);
+    assert.equal(scrubbed.includes("@lab"), false);
+    assert.equal(scrubbed.includes("VERIFIED:"), false);
+    assert.equal(scrubbed.includes("L1"), false);
+
+    // Verify gate blocks co-editing judge + harness and blocks fake subtraction tiers
+    const coEditGate = evaluateDiffGate({
+      changedFiles: ["config/SYSTEM.md", "scripts/eval/blind-quality-compare.mjs"],
+      diffText: "",
+      tier: "vertical",
+      holdoutTask: "t1",
+    });
+    assert.equal(coEditGate.ok, false);
+    assert.ok(coEditGate.violations.some((v) => v.includes("EVAL-WRITE-SEPARATION-VIOLATION")));
+
+    const fakeSubGate = evaluateDiffGate({
+      changedFiles: ["config/SYSTEM.md"],
+      diffText: "diff --git a/config/SYSTEM.md b/config/SYSTEM.md\n+++ b/config/SYSTEM.md\n+line1\n+line2\n-old1",
+      tier: "subtraction",
+    });
+    assert.equal(fakeSubGate.ok, false);
+    assert.ok(fakeSubGate.violations.some((v) => v.includes("FAKE-SUBTRACTION-TIER")));
     // Verify all docs/behavioral-contract/*.md files have ZERO contamination tokens!
     const bcDir = join(REPO_ROOT, "docs/behavioral-contract");
     for (const f of readdirSync(bcDir).filter((n) => n.endsWith(".md"))) {
