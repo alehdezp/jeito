@@ -1,3 +1,5 @@
 {"attemptId":"att-mxewk55p","ts":"2026-12-08T16:17:21.181Z","candidateSha":"e67944e","hypothesisId":"EXP-004-v3-uncontaminated-verify","tasks":["GF-01-cofounder","CG-02-endogenous"],"negativeControls":["P6-pushback"]}
 {"attemptId":"att-mxeym85p","ts":"2026-12-08T17:14:57.613Z","candidateSha":"c045441","hypothesisId":"EXP-006-007-WALL01","tasks":["WALL-01-cofounder","WALL-01-execution"],"negativeControls":["P6-pushback"]}
 {"attemptId":"att-mxf4hzun","ts":"2026-12-08T19:59:37.919Z","candidateSha":"8487708","hypothesisId":"EXP-008c-ASYMMETRIC-3XHIGH-COUNCIL","tasks":["GF-02-cofounder"],"negativeControls":[]}
+{"attemptId":"att-mxf6yjjl","ts":"2026-12-08T21:08:29.169Z","candidateSha":"a9a5c5d","hypothesisId":"PROOF1-GF03-MACOS-CALL-COPILOT","tasks":["GF-03-cofounder"],"negativeControls":[]}
+{"attemptId":"att-mxf79y3f","ts":"2026-12-08T21:17:21.243Z","candidateSha":"a9a5c5d","hypothesisId":"PROOF2-SCALE2500-OPEN-SEO","tasks":["SCALE2500-cofounder","SCALE2500-execution"],"negativeControls":[]}
