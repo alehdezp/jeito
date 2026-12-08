@@ -37,7 +37,8 @@ export function formatSearch(
   freshness?: string,
   opts?: FormatSearchOptions,
 ): string {
-  return encodeGcfRecords(xsearchRecords(results), {
+  const records = xsearchRecords(results);
+  const gcfOpts = {
     maxChars: inlineChars,
     comments: [
       ...(opts?.extraComments ?? []),
@@ -48,7 +49,21 @@ export function formatSearch(
       ...(freshness ? { freshness } : {}),
       ...(opts?.extraMetadata ?? {}),
     },
-  });
+  };
+  const encoded = encodeGcfRecords(records, gcfOpts);
+  if (records.length > 0 && /\bshownRecords\s*[:=]\s*0\b/.test(encoded)) {
+    for (const snippetCap of [600, 200]) {
+      const compacted = records.map((rec) => {
+        if (typeof rec.snippet === "string" && rec.snippet.length > snippetCap) {
+          return { ...rec, snippet: `${rec.snippet.slice(0, snippetCap - 1)}…` };
+        }
+        return rec;
+      });
+      const rescued = encodeGcfRecords(compacted, gcfOpts);
+      if (!/\bshownRecords\s*[:=]\s*0\b/.test(rescued)) return rescued;
+    }
+  }
+  return encoded;
 }
 
 

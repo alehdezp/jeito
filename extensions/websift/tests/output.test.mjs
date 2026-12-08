@@ -97,3 +97,18 @@ test("structured answer data is the first GCF record before provider-ordered sou
   assert.equal(decoded.records[1].providerOrder, 1);
   assert.equal(decoded.totalRecords, 2);
 });
+
+test("formatSearch rescues oversized lead snippets instead of returning shownRecords=0 blackout", () => {
+  const oversizedResults = Array.from({ length: 10 }, (_, idx) => ({
+    title: `Semantic lead ${idx + 1}`,
+    url: `https://arxiv.org/abs/2610.000${idx}`,
+    snippet: `highlight-${idx}:` + "word ".repeat(2200),
+    sourceType: "academic",
+  }));
+  const content = formatSearch(oversizedResults, 4_000);
+  const decoded = decodeGeneric(content);
+  assert.equal(decoded.totalRecords, 10);
+  assert.ok(decoded.shownRecords >= 3, `expected >=3 leads rendered, got shownRecords=${decoded.shownRecords}`);
+  assert.equal(decoded.records[0].title, "Semantic lead 1");
+  assert.equal(decoded.records[0].url, "https://arxiv.org/abs/2610.0000");
+});

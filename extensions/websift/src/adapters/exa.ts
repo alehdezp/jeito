@@ -87,7 +87,9 @@ export function normalizeExaSearch(response: unknown, kind: SearchIntent["kind"]
   const results = rows.flatMap((item) => {
     if (!item || typeof item !== "object" || typeof item.title !== "string" || typeof item.url !== "string") return [];
     const highlights = Array.isArray(item.highlights) ? item.highlights.filter((value): value is string => typeof value === "string") : [];
-    return [{ title: item.title, url: item.url, snippet: highlights.join(" … ") || (typeof item.text === "string" ? item.text.slice(0, 1000) : ""), publishedAt: typeof item.publishedDate === "string" ? item.publishedDate : undefined, score: typeof item.score === "number" ? item.score : undefined, sourceType: kind === "academic" ? "academic" : kind === "code" ? "code" : "organic" }];
+    const joinedHighlights = highlights.join(" … ");
+    const boundedHighlights = joinedHighlights.length > 1200 ? `${joinedHighlights.slice(0, 1199)}…` : joinedHighlights;
+    return [{ title: item.title, url: item.url, snippet: boundedHighlights || (typeof item.text === "string" ? item.text.slice(0, 1000) : ""), publishedAt: typeof item.publishedDate === "string" ? item.publishedDate : undefined, score: typeof item.score === "number" ? item.score : undefined, sourceType: kind === "academic" ? "academic" : kind === "code" ? "code" : "organic" }];
   });
   if (!results.length) throw new ProviderError("unavailable", "Exa result row shape changed");
   return results;
