@@ -592,6 +592,25 @@ test("3d. docs_search(view:'claims') eliminates spurious cross-doc conflicts whi
   assert.equal(conflictLedger.conflicts[0].kind, "numerical_conflict");
   assert.equal(conflictLedger.conflicts[0].key, "retry_timeout");
 
+  // Prose sentences sharing only 1 domain word + pronouns ("redirect" + "their") across user/spec docs must NOT emit a bogus rule_conflict!
+  writeFileSync(
+    join(root, "docs", "spec-proxy.md"),
+    "# Proxy Spec\n\nThe outbound proxy must never follow a redirect to their internal network.\n",
+  );
+  writeFileSync(
+    join(root, "docs", "user-guide.md"),
+    "# User Guide\n\nSite audits allow teams to inspect redirect chains across their public pages.\n",
+  );
+  const nonConflictLedger = buildDocsClaimsLedger(
+    "redirect their proxy",
+    [
+      { path: "docs/spec-proxy.md", readSelector: "docs/spec-proxy.md:1..3", startLine: 1, endLine: 3, authorityRole: "current", finalScore: 5 },
+      { path: "docs/user-guide.md", readSelector: "docs/user-guide.md:1..3", startLine: 1, endLine: 3, authorityRole: "current", finalScore: 5 },
+    ],
+    root,
+  );
+  assert.equal(nonConflictLedger.conflicts.length, 0, `expected 0 false-positive rule conflicts, got: ${JSON.stringify(nonConflictLedger.conflicts)}`);
+
   // closureComplete stays true even when >12 casual wikilinks exist on a matched doc!
   const linkedLines = ["# Hub Doc", ""];
   for (let i = 1; i <= 16; i++) {

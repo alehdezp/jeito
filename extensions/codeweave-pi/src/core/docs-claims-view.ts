@@ -76,6 +76,8 @@ const GENERIC_CONFLICT_WORDS = new Set([
   "model", "agent", "output", "input", "result", "results", "text", "data", "system", "user",
   "docs", "document", "section", "line", "lines", "run", "runs", "call", "calls", "time",
   "repo", "project", "extension", "package", "error", "errors", "change", "changes",
+  "their", "there", "these", "those", "where", "which", "while", "other", "every", "after",
+  "before", "under", "first", "about", "through", "between", "across", "using", "local",
 ]);
 const BENCHMARK_GENERIC_UNITS = new Set(["%", "byte", "kb", "mb", "gb", "token"]);
 
@@ -461,7 +463,7 @@ export function buildDocsClaimsLedger(
             || (hasQueryOverlap && (sharedTokens.length >= 2 || (sharedTokens.length >= 1 && hasStrongPair)));
           const isStrongDomainConflict =
             hasStrongPair
-            && sharedDomain.length >= 2
+            && (sharedDomain.length >= 3 || (sharedTokens.length >= 1 && sharedDomain.length >= 2))
             && (qTerms.size === 0 || sharedDomain.some(t => qTerms.has(t)));
           if (isTokenConflict || isStrongDomainConflict) {
             const keyParts = [...new Set([...sharedTokens, ...sharedDomain])].slice(0, 3);
