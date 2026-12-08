@@ -2441,7 +2441,17 @@ if (SOCK && TOKEN) {
     async why(target, opts = {}) { return await _rt("intent.why", _normIntentWhy(target, opts)); },
     async record(entry, opts = {}) { return await _rt("intent.record", _normIntentEntry(entry, opts)); },
     async assumption(entry, opts = {}) { return await _rt("intent.assumption", _normIntentEntry(entry, opts)); },
+    async spar(q, opts = {}) {
+      const p = typeof q === "string" ? { question: q, ...(opts && typeof opts === "object" ? opts : {}) } : (q && typeof q === "object" ? q : {});
+      return await _rt("intent.spar", p);
+    },
+    async poke(a, b) {
+      const p = a && typeof a === "object" ? a : (typeof a === "string" && typeof b === "string" ? { id: a, challenge: b } : { challenge: String(a ?? "") });
+      return await _rt("intent.poke", p);
+    },
+    async spine() { return await _rt("intent.spine", {}); },
   };
+  globalThis.council = globalThis.intent;
 
   // Native sessions.* transcript inspector
   globalThis.sessions = {
@@ -4088,6 +4098,25 @@ class _IntentNs:
         else:
             payload = extra
         return _rpc("bridge", "intent.assumption", payload)
+    def spar(self, question=None, opts=None, **kwargs):
+        extra = {**(opts if isinstance(opts, dict) else {}), **kwargs}
+        if isinstance(question, dict):
+            payload = {**question, **extra}
+        elif question is not None:
+            payload = {"question": str(question), **extra}
+        else:
+            payload = extra
+        return _rpc("bridge", "intent.spar", payload)
+    def poke(self, id_or_challenge=None, challenge=None, **kwargs):
+        if isinstance(id_or_challenge, dict):
+            payload = {**id_or_challenge, **kwargs}
+        elif isinstance(id_or_challenge, str) and isinstance(challenge, str):
+            payload = {"id": id_or_challenge, "challenge": challenge, **kwargs}
+        else:
+            payload = {"challenge": str(id_or_challenge or ""), **kwargs}
+        return _rpc("bridge", "intent.poke", payload)
+    def spine(self):
+        return _rpc("bridge", "intent.spine", {})
 
 class _LabNs:
     def status(self, branch=None, **opts):
@@ -4159,6 +4188,7 @@ visual = _VisualNs()
 delta = _DeltaNs()
 sessions = _SessionsNs()
 intent = _IntentNs()
+council = intent
 lab = _LabNs()
 ${buildPythonOrganParitySnippet()}
 

@@ -752,6 +752,22 @@ export const ORGAN_CONTRACTS = {
   "intent.why": { mutates: false, positional: ["target"] },
   "intent.record": { mutates: true, positional: ["summary"] },
   "intent.assumption": { mutates: true, positional: ["summary"] },
+  "intent.spar": {
+    mutates: false,
+    normalize: ([a0, a1]) => ({
+      payload: typeof a0 === "string" ? { question: a0, ...(asObj(a1) ?? {}) } : (asObj(a0) ?? {}),
+    }),
+  },
+  "intent.poke": {
+    mutates: false,
+    normalize: ([a0, a1]) => {
+      const obj0 = asObj(a0);
+      if (obj0) return { payload: obj0 };
+      if (typeof a0 === "string" && typeof a1 === "string") return { payload: { id: a0, challenge: a1 } };
+      return { payload: { challenge: String(a0 ?? "") } };
+    },
+  },
+  "intent.spine": { mutates: false, positional: [] },
 
   // 17. lib.*
   "lib.save": {
@@ -843,6 +859,7 @@ export const CODEMODE_GLOBAL_NAMES = [
   "sh", "jobs", "batch", "all",
   "fs", "git", "gh", "s", "s1", "frames", "spill", "refactor", "probe", "verify",
   "tx", "world", "lab", "ego", "ws", "visual", "web", "sessions", "intent", "lib",
+  "council",
   "store", "load", "$last", "pack()", "shape()", "data",
 ] as const;
 

@@ -1146,13 +1146,41 @@ function executeSqlCore(
     } catch (sqlErr) {
       const msg = sqlErr instanceof Error ? sqlErr.message : String(sqlErr);
       if (/no such (?:table|column)|ambiguous column/i.test(msg)) {
-        throw new Error(`${msg}\n${formatSchemaCatalog(schemas)}`);
+        const missingCol = /no such column:\s*(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)/i.exec(msg)?.[1];
+        const hint = missingCol ? suggestClosestSqlColumn(missingCol, schemas) : "";
+        throw new Error(`${msg}${hint ? ` (${hint})` : ""}\n${formatSchemaCatalog(schemas)}`);
       }
       throw sqlErr;
     }
   } finally {
     try { db.close(); } catch {}
   }
+}
+
+const SQL_COLUMN_SYNONYM_GROUPS: ReadonlyArray<ReadonlySet<string>> = [
+  new Set(["kind", "type", "event", "event_type", "action", "category"]),
+  new Set(["ts", "timestamp", "time", "created_at", "occurred_at", "date"]),
+  new Set(["id", "row_id", "line_seq", "lineseq", "seq"]),
+  new Set(["user", "user_id", "userid", "actor", "actor_id", "author"]),
+  new Set(["workspace", "workspace_id", "workspaceid", "tenant", "tenant_id"]),
+  new Set(["msg", "message", "summary", "detail", "note", "text", "error"]),
+];
+
+function suggestClosestSqlColumn(missingCol: string, schemas: ReadonlyArray<{ name: string; columns: readonly string[] }>): string {
+  const target = missingCol.toLowerCase();
+  const primaryCols = schemas.find((s) => s.name === "t" || s.name === "rows")?.columns
+    ?? schemas.flatMap((s) => s.columns);
+  const uniqueCols = [...new Set(primaryCols)];
+  if (uniqueCols.length === 0) return "";
+  for (const grp of SQL_COLUMN_SYNONYM_GROUPS) {
+    if (grp.has(target)) {
+      const hit = uniqueCols.find((c) => grp.has(c.toLowerCase()) && c.toLowerCase() !== target);
+      if (hit) return `Did you mean "${hit}"?`;
+    }
+  }
+  const subHit = uniqueCols.find((c) => c.toLowerCase().includes(target) || target.includes(c.toLowerCase()));
+  if (subHit) return `Did you mean "${subHit}"?`;
+  return "";
 }
 
 /**

@@ -610,11 +610,34 @@ function buildSqlCtx(opts?: DecorateToolOptions): SqlEngineContext {
 
 export function attachSqlDecorator<T>(obj: T, opts?: DecorateToolOptions): T {
   if (!obj || typeof obj !== "object") return obj;
+  const rec = obj as Record<string, unknown>;
   defineNonEnum(obj as Record<string, unknown>, "sql", {
     value(this: unknown, query: string, params?: unknown) {
       return runSqlOnResult(this, query, params, buildSqlCtx(opts));
     },
   });
+  if (!("schema" in rec)) {
+    defineNonEnum(rec, "schema", {
+      get(this: unknown) {
+        try {
+          return runSqlOnResult(this, "PRAGMA table_info(t)", undefined, buildSqlCtx(opts)).filter((c: any) => String(c.name) !== "_json");
+        } catch {
+          return [];
+        }
+      },
+    });
+  }
+  if (!("columns" in rec)) {
+    defineNonEnum(rec, "columns", {
+      get(this: unknown) {
+        try {
+          return runSqlOnResult(this, "PRAGMA table_info(t)", undefined, buildSqlCtx(opts)).map((c: any) => String(c.name)).filter((n: string) => n !== "_json");
+        } catch {
+          return [];
+        }
+      },
+    });
+  }
   return obj;
 }
 
@@ -920,6 +943,32 @@ export function decorateRawOutputResult<T>(
       return runSqlOnResult(pathHint ? { path: pathHint, rawText: raw } : raw, query, params, buildSqlCtx(opts));
     },
   });
+  if (!("schema" in rec)) {
+    defineNonEnum(rec, "schema", {
+      get(this: Record<string, unknown>) {
+        try {
+          const raw = getRaw(this);
+          const pathHint = typeof this.path === "string" ? this.path : "";
+          return runSqlOnResult(pathHint ? { path: pathHint, rawText: raw } : raw, "PRAGMA table_info(t)", undefined, buildSqlCtx(opts)).filter((c: any) => String(c.name) !== "_json");
+        } catch {
+          return [];
+        }
+      },
+    });
+  }
+  if (!("columns" in rec)) {
+    defineNonEnum(rec, "columns", {
+      get(this: Record<string, unknown>) {
+        try {
+          const raw = getRaw(this);
+          const pathHint = typeof this.path === "string" ? this.path : "";
+          return runSqlOnResult(pathHint ? { path: pathHint, rawText: raw } : raw, "PRAGMA table_info(t)", undefined, buildSqlCtx(opts)).map((c: any) => String(c.name)).filter((n: string) => n !== "_json");
+        } catch {
+          return [];
+        }
+      },
+    });
+  }
   return obj;
 }
 

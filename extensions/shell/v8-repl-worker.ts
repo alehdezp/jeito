@@ -4964,6 +4964,7 @@ export class V8ReplEngine {
     });
     globals.sessions = makeNamespaceProxy("sessions");
     globals.intent = makeNamespaceProxy("intent");
+    globals.council = globals.intent;
     globals.graph = makeNamespaceProxy("graph");
     globals.code = makeNamespaceProxy("code");
     globals.docs = makeNamespaceProxy("docs");
