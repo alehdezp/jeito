@@ -409,6 +409,7 @@ export function evaluateDiffGate({
   holdoutTask = "",
   judgePromptTexts = [],
   allowEvalCoEdit = false,
+  reproTexts = [],
 }) {
   const violations = [];
   const warnings = [];
@@ -474,6 +475,28 @@ export function evaluateDiffGate({
       for (const pat of CONTAMINATION_PATTERNS) {
         if (pat.re.test(addedJoined)) {
           violations.push(`[CONTAMINATION-OR-LAUNDERING:${pat.id}] ${rel} contains prohibited benchmark/laundered answer pattern (${pat.reason})`);
+        }
+      }
+      if (Array.isArray(reproTexts) && reproTexts.length > 0) {
+        const GENERIC_REPRO_WORDS = new Set([
+          "import", "export", "const", "async", "await", "function", "return", "throw", "error", "console",
+          "shadow_import_ok", "process", "argv", "assert", "strict", "equal", "match", "string", "number",
+          "object", "array", "promise", "resolve", "dirname", "mkdtempsync", "writefilesync", "readfilesync",
+          "rmsync", "exists", "status", "result", "output", "input", "value", "check", "verify", "expected",
+          "actual", "reproduced", "target", "workspace", "sqlite", "table", "index", "query", "select",
+        ]);
+        const reproTokens = new Set(
+          reproTexts
+            .join("\n")
+            .toLowerCase()
+            .match(/[a-z][a-z0-9_]{6,}/g)
+            ?.filter((tok) => !GENERIC_REPRO_WORDS.has(tok)) || [],
+        );
+        const leakedTokens = [...new Set((addedJoined.toLowerCase().match(/[a-z][a-z0-9_]{6,}/g) || []).filter((t) => reproTokens.has(t)))];
+        if (leakedTokens.length >= 3) {
+          violations.push(
+            `[REPRO-TOKEN-LEAK] ${rel} shares ${leakedTokens.length} distinctive tokens with humiliation repros (${leakedTokens.slice(0, 6).join(", ")}) — scrub task/repro specifics from prompts/textbooks.`,
+          );
         }
       }
     }
@@ -1197,6 +1220,12 @@ async function runCli() {
       holdoutTask: typeof flags["holdout-task"] === "string" ? flags["holdout-task"] : "",
       judgePromptTexts,
       allowEvalCoEdit: Boolean(flags["allow-eval-coedit"]),
+      reproTexts:
+        typeof flags["repro-dir"] === "string" && existsSync(resolve(String(flags["repro-dir"])))
+          ? readdirSync(resolve(String(flags["repro-dir"])))
+              .filter((f) => /\.(?:mjs|js|ts)$/.test(f))
+              .map((f) => readFileSync(join(resolve(String(flags["repro-dir"])), f), "utf8"))
+          : [],
     });
     console.log(JSON.stringify(res, null, 2));
     if (!res.ok) process.exit(1);
