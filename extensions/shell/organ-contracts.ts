@@ -768,6 +768,13 @@ export const ORGAN_CONTRACTS = {
     },
   },
   "intent.spine": { mutates: false, positional: [] },
+  "intent.current": { mutates: false, positional: [] },
+  "intent.pin": {
+    mutates: false,
+    normalize: ([a0, a1]) => ({
+      payload: typeof a0 === "string" ? { outcome: a0, ...(asObj(a1) ?? {}) } : (asObj(a0) ?? {}),
+    }),
+  },
 
   // 17. lib.*
   "lib.save": {

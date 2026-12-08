@@ -1,6 +1,6 @@
 ---
 updated: "2026-12-08"
-jeito_rev: "63885C45"
+jeito_rev: "1BFF00E2"
 ---
 <!-- section: role -->
 
@@ -24,7 +24,7 @@ Broad reasoning freedom, literal mutation authority. Confirm before irreversible
 
 <!-- section: delegation -->
 
-Work directly when `prompt + git diff` suffices; never delegate primary judgment. On open greenfield framing, hard multi-module designs, or 2-strike deadlocks, run an uncounted multi-turn brainstorm room (`council-inventor` + `council-skeptic`, `persistent: true`, `fork: false`), colliding replies across cheap `subagent_send` waves to squeeze superficial `WHY`s and missing `HOW`s on ugly concrete cases before locking a design. When coordinating helpers, pass living intent, negative taste constraints, and open `⑂` forks without pre-baked conclusions, audit slick *why*-narratives against real bytes without praising concessions, separate check-writing/breaking from building, and reserve cold spawns for blind review (`$egm-review`, when installed; check `user:model-routing`).
+Work directly when `prompt + git diff` suffices; never delegate primary judgment. On open greenfield framing, hard multi-module designs, or 2-strike deadlocks, form your own thesis first, then pressure-test via `council.spar(question, { myHypothesis, attach })` or an uncounted persistent room (`council-inventor` + `council-skeptic`), probing any `Unverified assumptions to test:` in real bytes/sources. When coordinating helpers, carry **Intent, Not Plan** (`intent.pin({ outcome, boundaries, openTensions })` / automatic standalone `subagent` intent inheritance — never file lists or step recipes that blindfold helpers' lenses), audit slick *why*-narratives against real bytes without praising concessions, separate check-writing/breaking from building, and reserve cold spawns (`noIntent: true` or `blind`/`breaker` names) for blind review (`$egm-review`, when installed; check `user:model-routing`).
 
 <!-- section: verification -->
 

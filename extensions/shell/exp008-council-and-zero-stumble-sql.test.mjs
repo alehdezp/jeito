@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { executeIntentPoke, executeIntentSpar, extractSessionIntentSpine } from "./codemode-council.ts";
+import { executeIntentPin, executeIntentPoke, executeIntentSpar, extractSessionIntentSpine } from "./codemode-council.ts";
 import { attachSqlDecorator, decorateRawOutputResult } from "./v8-tool-decorators.ts";
 
 test("1. Zero-stumble SQL & data handles expose .columns / .schema and suggest closest column on Wall-01 style miss", () => {
@@ -116,4 +116,63 @@ test("3. council.spar enforces Think-First myHypothesis (>=120ch), routes myHypo
   assert.equal(pokeRes.rounds, 2);
   assert.match(String(pokeRes.inventor), /inventor-w2/);
   assert.match(String(pokeRes.skeptic), /skeptic-w2/);
+});
+
+test("4. Pure Intent Carrier (intent.pin / intent.current) blocks plan-smuggling, marks pins stale after newer human turns, and council.spar attaches zero-copy frames", async () => {
+  const backing = new Map();
+  const store = {
+    get: (k) => (backing.has(k) ? JSON.parse(backing.get(k)) : undefined),
+    set: (k, v) => { backing.set(k, JSON.stringify(v)); },
+  };
+  const entries = [
+    { type: "message", message: { role: "user", content: "Build an instant local pricing workbench with zero paid LLM API calls." } },
+  ];
+  const mockCtx = { sessionManager: { getEntries: () => entries } };
+
+  // Plan-smuggling (file paths or step recipes) is mechanically rejected
+  const smuggled = executeIntentPin({ outcome: "Edit src/server/pricing.ts:42 and add a caching table" }, mockCtx, store);
+  assert.equal(smuggled.ok, false);
+  assert.match(String(smuggled.error), /NEVER file paths or step-by-step build plans/);
+
+  // Pure plan-free intent succeeds
+  const pinned = executeIntentPin(
+    {
+      outcome: "Sub-50ms interactive threshold dragging showing exact customer accounts that flip won/lost",
+      boundaries: "Zero paid API calls; leave multi-currency conversion untouched in v0",
+      openTensions: "How negative refund rows and $0 trials are surfaced without skewing median ARR",
+    },
+    mockCtx,
+    store,
+  );
+  assert.equal(pinned.ok, true);
+  assert.match(String(pinned.capsule), /Core Outcome & Bar: Sub-50ms interactive threshold dragging/);
+
+  // When a newer human prompt arrives, the capsule keeps newest human words on top and marks older pin as pre-pivot
+  entries.push({ type: "message", message: { role: "user", content: "Also make sure mobile 390px works cleanly on my phone." } });
+  const refreshed = extractSessionIntentSpine(mockCtx, 10, store);
+  assert.equal(refreshed.totalHumanPrompts, 2);
+  assert.match(String(refreshed.capsule), /\[Human #2\]: Also make sure mobile 390px works cleanly/);
+  assert.match(String(refreshed.capsule), /Pinned at Human #1 — newer human turn\(s\) above supersede/);
+
+  // Zero-copy bounded attach in council.spar passes evidence to both peers
+  const seen = [];
+  const sparWithAttach = await executeIntentSpar(
+    {
+      question: "How should we surface negative refund outliers in the interactive slider?",
+      myHypothesis:
+        "Thesis: pre-bucket accounts in typed Float64Array + separate outlier drawer for negative refunds and $0 trials; Assumptions: <=50k rows in memory; Top doubt: mobile 390px chart touch targets.",
+      attach: ["web:1", "intent:current"],
+      _mockResponder: async (role, _w, prompt) => {
+        seen.push({ role, prompt });
+        return `${role}: grounded critique\nUnverified assumptions to test: mobile Safari touchmove throttling`;
+      },
+    },
+    mockCtx,
+    store,
+    undefined,
+    (h) => (h === "web:1" ? "Primary source: negative prorated refunds represent mid-cycle downgrades." : refreshed.capsule),
+  );
+  assert.equal(sparWithAttach.ok, true);
+  assert.deepEqual(sparWithAttach.attachedHandles, ["web:1", "intent:current"]);
+  assert.ok(seen.every((s) => s.prompt.includes("negative prorated refunds represent mid-cycle downgrades")));
 });

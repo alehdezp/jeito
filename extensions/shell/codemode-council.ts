@@ -30,11 +30,91 @@ function compactLongPaste(text: string, maxChars = 480): string {
 export interface IntentSpineSnapshot {
   ok: true;
   count: number;
+  totalHumanPrompts?: number;
   prompts: Array<{ index: number; text: string }>;
   text: string;
+  pin?: IntentPinRecord | null;
+  capsule?: string;
 }
 
-export function extractSessionIntentSpine(ctx: any, maxPrompts = 10): IntentSpineSnapshot {
+export interface IntentPinRecord {
+  outcome: string;
+  boundaries: string;
+  openTensions: string;
+  pinnedAtHumanPromptCount: number;
+}
+
+const INTENT_PIN_STORE_KEY = "__jeito_intent_pin_v1__";
+const PLAN_FILE_PATH_RE = /(?:^|[\s`'"(])(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|py|rs|go|java|kt|swift|rb|php|sql|yaml|yml|toml|json|md)\b|\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|mjs|py|rs|go|sql):(?:\d+|[A-Za-z_])/i;
+const PLAN_STEP_RECIPE_RE = /(?:^|\n)\s*(?:1\.\s+(?:edit|modify|update|create|write|patch|add|delete|refactor|run)\b|step\s+1\b)/i;
+
+export function validatePureIntentPin(raw: Record<string, unknown>): { ok: true; outcome: string; boundaries: string; openTensions: string } | { ok: false; error: string } {
+  const outcome = String(raw.outcome ?? raw.why ?? raw.goal ?? "").trim();
+  const boundaries = String(raw.boundaries ?? raw.neverDo ?? raw.constraints ?? "").trim();
+  const openTensions = String(raw.openTensions ?? raw.tensions ?? raw.openForks ?? "").trim();
+  if (!outcome && !boundaries && !openTensions) {
+    return { ok: false, error: "intent.pin({ outcome, boundaries?, openTensions? }) requires at least one non-empty intent field" };
+  }
+  const combined = [outcome, boundaries, openTensions].filter(Boolean).join("\n");
+  if (combined.length > 1_800) {
+    return { ok: false, error: "intent.pin must stay concise (<=1,800 chars total) — capture pure human intent, hard boundaries, and open tensions, not a specification wall" };
+  }
+  if (PLAN_FILE_PATH_RE.test(combined) || PLAN_STEP_RECIPE_RE.test(combined)) {
+    return {
+      ok: false,
+      error:
+        "intent.pin holds pure human INTENT (desired outcome/quality bar, hard 'never-do' boundaries, and open tensions when helpers cannot ask) — NEVER file paths or step-by-step build plans, which lock helpers into one narrow lens.",
+    };
+  }
+  return { ok: true, outcome, boundaries, openTensions };
+}
+
+export function executeIntentPin(rawArgs: unknown, ctx: any, store: CouncilKvStore): Record<string, unknown> {
+  const obj = typeof rawArgs === "string"
+    ? { outcome: rawArgs }
+    : rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+      ? (rawArgs as Record<string, unknown>)
+      : {};
+  if (obj.clear === true) {
+    store.set(INTENT_PIN_STORE_KEY, null);
+    return { ok: true, cleared: true };
+  }
+  const checked = validatePureIntentPin(obj);
+  if (!checked.ok) return checked;
+  const spine = extractSessionIntentSpine(ctx);
+  const rec: IntentPinRecord = {
+    outcome: checked.outcome,
+    boundaries: checked.boundaries,
+    openTensions: checked.openTensions,
+    pinnedAtHumanPromptCount: spine.totalHumanPrompts ?? spine.count,
+  };
+  store.set(INTENT_PIN_STORE_KEY, rec);
+  const fresh = extractSessionIntentSpine(ctx, 10, store);
+  return { ok: true, pin: rec, capsule: fresh.capsule };
+}
+
+export function formatLivingIntentCapsule(spine: { count: number; totalHumanPrompts: number; text: string }, pin?: IntentPinRecord | null, maxChars = 2_400): string {
+  const lines: string[] = [
+    "[Living Founder Intent — Intent, Not Plan (align your lens to these human outcomes & boundaries; invent your own best approach)]",
+    "Verbatim Founder Prompts (chronological authority — latest human turn governs on any pivot):",
+    spine.text,
+  ];
+  if (pin && (pin.outcome || pin.boundaries || pin.openTensions)) {
+    const isStale = spine.totalHumanPrompts > pin.pinnedAtHumanPromptCount;
+    lines.push(
+      isStale
+        ? `Distilled Intent Notes [Pinned at Human #${pin.pinnedAtHumanPromptCount} — newer human turn(s) above supersede any conflicting assumption]:`
+        : `Distilled Intent Notes (pinned at Human #${pin.pinnedAtHumanPromptCount}):`,
+    );
+    if (pin.outcome) lines.push(`- Core Outcome & Bar: ${pin.outcome}`);
+    if (pin.boundaries) lines.push(`- Hard Boundaries / Never-Do: ${pin.boundaries}`);
+    if (pin.openTensions) lines.push(`- Open Tensions (if you cannot pause to ask, preserve optionality / flag plainly): ${pin.openTensions}`);
+  }
+  const full = lines.join("\n");
+  return full.length <= maxChars ? full : `${full.slice(0, maxChars - 24).trimEnd()}\n… [intent capsule bounded]`;
+}
+
+export function extractSessionIntentSpine(ctx: any, maxPrompts = 10, store?: CouncilKvStore): IntentSpineSnapshot {
   const prompts: Array<{ index: number; text: string }> = [];
   try {
     const entries: any[] = typeof ctx?.sessionManager?.getEntries === "function"
@@ -45,7 +125,7 @@ export function extractSessionIntentSpine(ctx: any, maxPrompts = 10): IntentSpin
       const msg = entry?.type === "message" ? entry.message : entry?.message ?? entry;
       if (!msg || msg.role !== "user") continue;
       const raw = stripAcpTags(extractMessageText(msg.content));
-      if (!raw || AUTOMATED_WAKE_RE.test(raw) || raw.includes("<subagent_report ")) continue;
+      if (!raw || AUTOMATED_WAKE_RE.test(raw) || raw.includes("<subagent_report ") || raw.startsWith("[Living Founder Intent —")) continue;
       humanIdx += 1;
       prompts.push({ index: humanIdx, text: compactLongPaste(raw) });
     }
@@ -57,7 +137,10 @@ export function extractSessionIntentSpine(ctx: any, maxPrompts = 10): IntentSpin
   const text = kept.length > 0
     ? kept.map((p) => `[Human #${p.index}]: ${p.text}`).join("\n")
     : "(no human prompt history captured yet)";
-  return { ok: true, count: kept.length, prompts: kept, text };
+  const rawPin = store?.get(INTENT_PIN_STORE_KEY);
+  const pin = rawPin && typeof rawPin === "object" && !Array.isArray(rawPin) ? (rawPin as IntentPinRecord) : null;
+  const capsule = formatLivingIntentCapsule({ count: kept.length, totalHumanPrompts: prompts.length, text }, pin);
+  return { ok: true, count: kept.length, totalHumanPrompts: prompts.length, prompts: kept, text, pin, capsule };
 }
 
 interface CouncilPeerTurn {
@@ -83,6 +166,7 @@ const INVENTOR_SYSTEM_PROMPT = [
   "HARD RULES (<=220 words, zero flattery, zero generic textbook filler):",
   "1. Propose 1-2 non-obvious architectures or representations that dissolve competing constraints with fewer moving parts, giving concrete HOWs (exact entities/contracts, input -> output behavior, and quantitative workload math where relevant).",
   "2. Name your own design's sharpest failure boundary and the concrete workload condition that flips the choice.",
+  "3. Epistemic Quarantine: never assert unverified numbers, latency/RAM benchmarks, or undocumented platform behaviors from model memory as settled fact — end with 'Unverified assumptions to test:' listing any load-bearing claim the lead should probe.",
 ].join("\n");
 
 const SKEPTIC_SYSTEM_PROMPT = [
@@ -91,6 +175,7 @@ const SKEPTIC_SYSTEM_PROMPT = [
   "HARD RULES (<=220 words, zero flattery, zero polite softening):",
   "1. Attack the exact layers `myHypothesis` ignored or quietly assumed away: host platform/runtime physics, operational/deployment boundaries, human/shared-identity behavior, internal contradictions between sections, legacy unmigrated artifacts, teardown/concurrency races, or unasked prematurely-locked product choices.",
   "2. Walk 2-3 concrete ugly break sequences (`real-world condition + action -> broken outcome`) and name any irreducible user decision that `myHypothesis` prematurely hardcoded as settled.",
+  "3. Epistemic Quarantine: never assert unverified numbers or undocumented behaviors from memory as hard fact — end with 'Unverified assumptions to test:' listing any load-bearing factual claim the lead should verify.",
 ].join("\n");
 
 async function runSingleStream(
@@ -169,6 +254,7 @@ export async function executeIntentSpar(
   ctx: any,
   store: CouncilKvStore,
   signal?: AbortSignal,
+  resolveAttach?: (handle: string) => Promise<string | undefined> | string | undefined,
 ): Promise<Record<string, unknown>> {
   const obj = typeof rawArgs === "string"
     ? { question: rawArgs }
@@ -195,14 +281,39 @@ export async function executeIntentSpar(
   }
   const reasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "medium";
   const mockResponder = typeof (obj as any)._mockResponder === "function" ? (obj as any)._mockResponder : undefined;
-  const spine = extractSessionIntentSpine(ctx);
+  const spine = extractSessionIntentSpine(ctx, 10, store);
+  const attachList = Array.isArray(obj.attach)
+    ? obj.attach.map((x) => String(x ?? "").trim()).filter(Boolean)
+    : typeof obj.attach === "string" && obj.attach.trim()
+      ? [obj.attach.trim()]
+      : [];
+  const attachedBlocks: string[] = [];
+  const attachedHandles: string[] = [];
+  if (attachList.length > 0 && typeof resolveAttach === "function") {
+    let remainingChars = 10_000;
+    for (const handle of attachList.slice(0, 6)) {
+      if (remainingChars <= 200) break;
+      try {
+        const resolved = await resolveAttach(handle);
+        if (typeof resolved === "string" && resolved.trim()) {
+          const clipped = resolved.length <= remainingChars
+            ? resolved.trim()
+            : `${resolved.slice(0, remainingChars - 28).trimEnd()}\n… [attached frame clipped]`;
+          attachedBlocks.push(`[Attached ${handle}]\n${clipped}`);
+          attachedHandles.push(handle);
+          remainingChars -= clipped.length;
+        }
+      } catch {}
+    }
+  }
   const blindInventorPacket = [
     "=== VERBATIM HUMAN-INTENT SPINE (DO NOT DRIFT FROM THESE RULINGS) ===",
-    spine.text,
+    spine.capsule ?? spine.text,
     "",
     "=== PROBLEM / DECISION FORK ===",
     question,
     ...(factualContext ? ["", "=== OBSERVED RAW FACTS / CONSTRAINTS ===", factualContext] : []),
+    ...(attachedBlocks.length > 0 ? ["", "=== ATTACHED SESSION EVIDENCE (BOUNDED ZERO-COPY) ===", attachedBlocks.join("\n\n")] : []),
   ].join("\n");
   const targetedSkepticPacket = [
     blindInventorPacket,
@@ -246,6 +357,7 @@ export async function executeIntentSpar(
     id,
     rounds: 1,
     intentAnchorsUsed: spine.count,
+    attachedHandles,
     inventor: invOut,
     skeptic: skepOut,
     text: `[council ${id} · asymmetric HIGH parallel wave · ${spine.count} human intent anchor(s)]\n\n## Peer A — Blind First-Principles Rival (Unanchored by myHypothesis)\n${invOut}\n\n## Peer B — Cross-Layer Reality Breaker (Attacking myHypothesis)\n${skepOut}`,

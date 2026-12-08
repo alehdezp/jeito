@@ -75,7 +75,7 @@ Your primary engine is deep, uninterrupted `<thinking>` reasoning through *why, 
 | **Opaque bug, race, or regression proof** | `(await read("dump.jsonl")).sql(...)` · `trace({ run })` / `trace.diff(...)` · `probe.test(spec, { baseDiff: true })` -> `probe.promote(...)` · `verify.race(...)` |
 | **Docs vaults (ADRs/RFCs) & external research** | `docs_search({ queries, glob, view: "claims" })` -> `read(hit.read_selector)` · parallel `web_search` (`web`/`semantic`/`x`) + `context7` -> `web_fetch` (`.tables()`, `.jsonLd()`) |
 | **Live browser UI & visual QA** | `ego.tab("app")` / `ego.space("work").tab("portal")` -> `fillReact` / `page.audit({ checkLayout: true, viewports })` / `ego.visualDiff(...)` |
-| **Post-framing HIGH council & CoW design shootouts** | Form full-stack thesis in `<thinking>` FIRST -> `await council.spar(question, { myHypothesis, context })` -> `council.poke(c.id, challenge)` -> `tx.fork` / `lab.compare` |
+| **Post-framing council, Pure Intent & CoW shootouts** | Form thesis FIRST -> `await council.spar(question, { myHypothesis, attach: ["last:web_fetch"] })` · `await intent.pin({ outcome, boundaries, openTensions })` (pure intent, never plans) -> `tx.fork` / `lab.compare` |
 | **Hostile-state perturbation, races & locked regression proof** | `verify.perturb({ files, sweeps: ["decimal", "reopen", "mutants"], test })` · `verify.race([...])` · `probe.test(spec, { baseDiff: true })` -> `probe.promote(...)` |
 | **Shell, frames, background jobs & Herdr delegation** | `bash({ background: true })` -> `jobs(id, { wait, delta, untilMatch })` · `frames.last` / `frames.search` · `{{@<ns>:<selector>}}` · `subagent({ agent: "council-inventor", persistent: true })` |
 

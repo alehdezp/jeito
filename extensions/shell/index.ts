@@ -53,6 +53,7 @@ import {
   SUBAGENT_AUTO_FOLD_CHARS,
 } from "./codemode-evidence.ts";
 import { formatWorkspaceLibsHint } from "./codemode-ws-libs.ts";
+import { extractSessionIntentSpine } from "./codemode-council.ts";
 import {
   detectWorkspaceStackSync,
   refreshCodemodeDescriptionForStack,
@@ -1203,14 +1204,19 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           if (typedAttach && typedAttach.length > 0) {
             const fileTokens: string[] = [];
             const frameHandles: string[] = [];
+            const intentPrefixes: string[] = [];
             for (const entry of typedAttach) {
-              if (/^file:/i.test(entry) || entry.startsWith("{{@")) {
+              if (entry === "intent:current" || entry === "intent:spine") {
+                const kv = getSharedCodemodeStore(ctx);
+                const cap = extractSessionIntentSpine(ctx, 10, kv).capsule;
+                if (cap) intentPrefixes.push(cap);
+              } else if (/^file:/i.test(entry) || entry.startsWith("{{@")) {
                 fileTokens.push(entry.startsWith("{{@") ? entry : `{{@${entry}}}`);
               } else {
                 frameHandles.push(entry);
               }
             }
-            const prefixes: string[] = [];
+            const prefixes: string[] = [...intentPrefixes];
             if (frameHandles.length > 0) {
               try {
                 const expanded = await expandByteZeroJeitoAttach(`JEITO_ATTACH: ${frameHandles.join(", ")}\n`, frames);
@@ -1246,6 +1252,29 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             try {
               const expanded = await expandByteZeroJeitoAttach(targetObj[field], frames);
               if (expanded.expanded) targetObj[field] = expanded.text;
+            } catch {}
+          }
+          // Automatic "Intent, Not Plan" inheritance for standalone subagents (unless fork:true, noIntent:true, or blind/goldfish/cold/breaker examiner):
+          const isSpawnCall = targetTool === "subagent" || targetTool === "mcp__t3-code__delegate_task";
+          const isBlindRole = /\b(?:blind|goldfish|cold|breaker)\b/i.test(`${agentName ?? ""} ${String(targetObj.agent ?? "")}`);
+          if ("noIntent" in targetObj) {
+            const skip = targetObj.noIntent === true;
+            delete targetObj.noIntent;
+            if (skip) return { agentName, handledField: field };
+          }
+          if (
+            isSpawnCall
+            && targetObj.fork !== true
+            && !isBlindRole
+            && !targetObj[field].includes("[Living Founder Intent —")
+            && !targetObj[field].includes("=== VERBATIM HUMAN-INTENT SPINE")
+          ) {
+            try {
+              const kv = getSharedCodemodeStore(ctx);
+              const spine = extractSessionIntentSpine(ctx, 8, kv);
+              if ((spine.totalHumanPrompts ?? spine.count) > 0 && spine.capsule) {
+                targetObj[field] = `${spine.capsule}\n\n${targetObj[field]}`;
+              }
             } catch {}
           }
         }

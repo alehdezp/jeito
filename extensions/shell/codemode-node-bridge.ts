@@ -2450,6 +2450,11 @@ if (SOCK && TOKEN) {
       return await _rt("intent.poke", p);
     },
     async spine() { return await _rt("intent.spine", {}); },
+    async current() { return await _rt("intent.current", {}); },
+    async pin(a, opts = {}) {
+      const p = typeof a === "string" ? { outcome: a, ...(opts && typeof opts === "object" ? opts : {}) } : (a && typeof a === "object" ? a : {});
+      return await _rt("intent.pin", p);
+    },
   };
   globalThis.council = globalThis.intent;
 
@@ -4117,6 +4122,16 @@ class _IntentNs:
         return _rpc("bridge", "intent.poke", payload)
     def spine(self):
         return _rpc("bridge", "intent.spine", {})
+    def current(self):
+        return _rpc("bridge", "intent.current", {})
+    def pin(self, outcome=None, **kwargs):
+        if isinstance(outcome, dict):
+            payload = {**outcome, **kwargs}
+        elif outcome is not None:
+            payload = {"outcome": str(outcome), **kwargs}
+        else:
+            payload = dict(kwargs)
+        return _rpc("bridge", "intent.pin", payload)
 
 class _LabNs:
     def status(self, branch=None, **opts):
