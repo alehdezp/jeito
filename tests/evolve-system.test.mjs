@@ -24,6 +24,8 @@ import {
   evaluateRealityInvariants,
   extractPrefixBeforeTurn,
   verifyHumiliationRepros,
+  isSilentDriverReflection,
+  reflectSessionDriver,
 } from "../scripts/evolve.mjs";
 import {
   buildCeilingJudgePrompt,
@@ -492,6 +494,49 @@ test("8. Convex-Risk Engine: ROUGH_DIAMOND quarantine, CALL1_STUMBLE / ORGAN_ABA
     const hum = verifyHumiliationRepros({ workspaceDir: dir, reproDir });
     assert.equal(hum.verifiedRedCount, 1);
     assert.equal(hum.discardedBrokenCount, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("9. Two-Turn Silence-Safe Driver Reflection: honors silence without Turn-2 escalation and cross-examines non-silent 20x claims on a cloned session", async () => {
+  const dir = makeTempDir("evolve-reflect-");
+  try {
+    const orig = join(dir, "orig.jsonl");
+    const initialBytes = JSON.stringify({ type: "session", id: "s1" }) + "\n";
+    writeFileSync(orig, initialBytes, "utf8");
+
+    let silentCalls = 0;
+    const silentRes = await reflectSessionDriver({
+      sessionPath: orig,
+      cwd: dir,
+      runner: async (_prompt, turn) => {
+        silentCalls++;
+        assert.equal(turn, 1, "must NEVER poke Turn 2 when Turn 1 returns NOTHING_WORTH_CHANGING");
+        return "NOTHING_WORTH_CHANGING";
+      },
+    });
+    assert.equal(silentRes.silent, true);
+    assert.equal(silentRes.turnsRun, 1);
+    assert.equal(silentCalls, 1);
+    assert.equal(readFileSync(orig, "utf8"), initialBytes, "original scored transcript must remain byte-untouched");
+
+    const calls = [];
+    const activeRes = await reflectSessionDriver({
+      sessionPath: orig,
+      cwd: dir,
+      runner: async (_prompt, turn) => {
+        calls.push(turn);
+        return turn === 1
+          ? "Turn 2: web_fetch clipped a 1.5K-token thread 2 lines above the DTS answer; 20x idea: add nested web loops inside council.spar."
+          : "Retract nested web loops inside council.spar (blows 20s latency); Keep short-page snippet expansion + zero-copy attach.";
+      },
+    });
+    assert.deepEqual(calls, [1, 2]);
+    assert.equal(activeRes.silent, false);
+    assert.equal(activeRes.turnsRun, 2);
+    assert.match(activeRes.turn2, /Retract nested web loops/);
+    assert.equal(isSilentDriverReflection("`NOTHING_WORTH_CHANGING`."), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

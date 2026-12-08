@@ -26,7 +26,7 @@
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -1123,6 +1123,79 @@ Commands:
       Link (prep) or remove (clean) gitignored .runtime / node_modules symlinks in an isolated evolution worktree.`);
 }
 
+export const REFLECT_TURN1_PROMPT = [
+  "Step out of the task role for a candid, unbiased engineering reflection on the tools and environment you just worked inside during this session (we are NOT grading you, and you do NOT need to praise or criticize anything out of politeness).",
+  "",
+  "Important rule first: **Silence is a full win and far better than filler.** Forced feedback makes agents invent minor nitpicks or random feature ideas that harm the system. Only answer if an exact moment you actually lived through in this session exposed either (a) a genuine point where a tool misled, slowed down, or boxed in your thinking, OR (b) a bold, creatively ambitious 20x improvement in how these tools could connect or work that would have changed what was possible here. Otherwise reply strictly `NOTHING_WORTH_CHANGING` and stop.",
+  "",
+  "If something genuinely high-value stood out, cite at most 1–2 exact turns from your run and state your boldest, sharpest idea.",
+].join("\n");
+
+export const REFLECT_TURN2_CROSS_EXAM_PROMPT = [
+  "Skeptical cross-examination of your Turn-1 reflection (retract or narrow anything that breaks under pressure — honesty beats defending an idea):",
+  "1. Could an existing capability already in your environment have solved that exact moment cleanly, or did you overstate the friction?",
+  "2. Attack your proposed 20x idea across completely unrelated projects (greenfield product/UI design, large polyglot codebases, deep research): where would it blow up latency, add maintenance chores, or create false-completeness lies?",
+  "3. List ONLY what survives cold scrutiny in a short Keep / Retract table (if nothing survives, reply `NOTHING_WORTH_CHANGING`).",
+].join("\n");
+
+export function isSilentDriverReflection(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return true;
+  return /^(?:`?NOTHING_WORTH_CHANGING`?|`?SILENT`?)\.?$/i.test(trimmed)
+    || (trimmed.length <= 160 && /\b(?:NOTHING_WORTH_CHANGING|SILENT)\b/i.test(trimmed));
+}
+
+export async function reflectSessionDriver({
+  sessionPath,
+  cwd = process.cwd(),
+  agentDir = process.env.PI_CODING_AGENT_DIR || join(process.env.HOME || "", ".pi", "agent"),
+  model = "antigravity/gemini-4-neon",
+  runner,
+}) {
+  const tempDir = mkdtempSync(join(tmpdir(), "jeito-evolve-reflect-"));
+  const clonedSession = join(tempDir, "reflect-session.jsonl");
+  copyFileSync(sessionPath, clonedSession);
+  const defaultRunner = (promptText) => {
+    const piBin = existsSync(join(agentDir, "bin", "pi"))
+      ? join(agentDir, "bin", "pi")
+      : (existsSync(join(process.env.HOME || "", ".pi", "agent", "bin", "pi"))
+          ? join(process.env.HOME || "", ".pi", "agent", "bin", "pi")
+          : "pi");
+    const r = spawnSync(piBin, ["--model", model, "--thinking", "high", "--session", clonedSession, "-p", promptText], {
+      cwd,
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+      encoding: "utf8",
+      timeout: 240_000,
+    });
+    return String(r.stdout || "").trim();
+  };
+  const ask = typeof runner === "function" ? runner : defaultRunner;
+  try {
+    const turn1 = await ask(REFLECT_TURN1_PROMPT, 1, clonedSession);
+    if (isSilentDriverReflection(turn1)) {
+      return {
+        ok: true,
+        silent: true,
+        turnsRun: 1,
+        turn1,
+        turn2: null,
+        note: "Driver chose silence (preferred over low-value noise); Turn 2 cross-exam skipped by design.",
+      };
+    }
+    const turn2 = await ask(REFLECT_TURN2_CROSS_EXAM_PROMPT, 2, clonedSession);
+    return {
+      ok: true,
+      silent: isSilentDriverReflection(turn2),
+      turnsRun: 2,
+      turn1,
+      turn2,
+      note: "Unbiased candidate lead only — verify against raw transcript and council before adopting or discarding.",
+    };
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
 async function runCli() {
   const [subcmd, ...rest] = process.argv.slice(2);
   if (!subcmd || subcmd === "--help" || subcmd === "-h" || subcmd === "help") {
@@ -1459,6 +1532,27 @@ async function runCli() {
     const verified = verifyHumiliationRepros({ workspaceDir: srcWs, reproDir });
     writeFileSync(join(outDir, "humiliation-verdict.json"), JSON.stringify(verified, null, 2) + "\n", "utf8");
     console.log(JSON.stringify(verified, null, 2));
+    return;
+  }
+
+  if (subcmd === "reflect") {
+    const { flags, positional } = parseFlags(rest);
+    const sessionPath = resolve(String(flags.session || positional[0] || ""));
+    if (!sessionPath || !existsSync(sessionPath)) {
+      throw new Error(`evolve reflect requires an existing --session <path.jsonl> (got: ${sessionPath})`);
+    }
+    const cwd = typeof flags.cwd === "string" ? resolve(flags.cwd) : process.cwd();
+    const agentDir = typeof flags["agent-dir"] === "string"
+      ? resolve(flags["agent-dir"])
+      : (process.env.PI_CODING_AGENT_DIR || join(process.env.HOME || "", ".pi", "agent"));
+    const model = typeof flags.model === "string" ? flags.model : "antigravity/gemini-4-neon";
+    const outPath = typeof flags.out === "string" ? resolve(flags.out) : "";
+    const result = await reflectSessionDriver({ sessionPath, cwd, agentDir, model });
+    if (outPath) {
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, JSON.stringify(result, null, 2) + "\n", "utf8");
+    }
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
 

@@ -79,8 +79,9 @@ node scripts/evolve.mjs worktree clean
 
 # 1. Read a complete T1..TN cognitive trace (0 middle turns skipped, full <thinking> + toolResults + spotlight pins)
 node scripts/evolve.mjs inspect /path/to/session.jsonl
-# Optional: run a non-leading revived-driver interview on a disposable temp fork:
-node scripts/evolve.mjs inspect /path/to/session.jsonl --interview
+# Mandatory post-run 2-Turn Silence-Safe Driver Reflection (even on 2-0 winners!):
+# Clones the session, rewards NOTHING_WORTH_CHANGING over filler, never pokes silence, and runs Turn-2 skeptical cross-exam on any 20x proposal:
+node scripts/evolve.mjs reflect --session /path/to/session.jsonl --agent-dir /path/to/agent-dir --cwd /path/to/ws
 
 # 2. Log specimens (docs/evolution/SPECIMENS.jsonl) & check cross-domain n>=2 clusters
 #    Schema: { kind: "lived_friction"|"driver_lead"|"ceiling_mediocrity"|"0.1x_deterministic_bug", organ, clusterKey, domain, task, evidence, summary }
