@@ -659,3 +659,70 @@ test("3e. lsp_validate({}) works without INVALID CALL in non-git greenfield fold
   assert.equal(afterWriteRes.isError, undefined, `expected clean non-git lsp_validate({}), got: ${afterWriteRes.content[0].text}`);
   assert.equal(afterWriteRes.content[0].text.includes("INVALID CALL"), false);
 });
+
+test("2e. REPLACE MATCH refuses multi-line block duplication when '-' is omitted while allowing sibling test/JSX appends", async (t) => {
+  const root = makeTempDir("slice-b-dup-block-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  snapshots.clear();
+
+  const shotFile = join(root, "shot.ts");
+  const source = [
+    "export function runShot(flag: boolean, page: any) {",
+    "  let shot = null;",
+    "  if (!shot && flag && page) {",
+    "    shot = page.takeOld();",
+    "  }",
+    "  return shot;",
+    "}",
+  ].join("\n") + "\n";
+  writeFileSync(shotFile, source);
+  const canon = realpathSync(shotFile);
+  const tag = computeTag(source);
+  snapshots.record(canon, source);
+
+  // Omitted '-' on multi-line if-block followed by '+' replacement block must fail closed
+  const dupRes = await applyPatch({
+    cwd: root,
+    patch: [
+      `[shot.ts#${tag}]`,
+      "REPLACE MATCH:",
+      "   if (!shot && flag && page) {",
+      "     shot = page.takeOld();",
+      "   }",
+      "+  if (!shot && flag && page) {",
+      "+    shot = page.takeNew();",
+      "+    page.flush();",
+      "+  }",
+    ].join("\n"),
+  });
+  assert.equal(dupRes.details.status, "error");
+  assert.match(dupRes.text, /omitted '-' on multi-line block/);
+
+  // Legitimate sibling test block append with zero '-' lines must succeed
+  const testFile = join(root, "a.test.ts");
+  const testSrc = [
+    'test("case", () => {',
+    "  const a = 1;",
+    "});",
+  ].join("\n") + "\n";
+  writeFileSync(testFile, testSrc);
+  const testCanon = realpathSync(testFile);
+  const testTag = computeTag(testSrc);
+  snapshots.record(testCanon, testSrc);
+
+  const okRes = await applyPatch({
+    cwd: root,
+    patch: [
+      `[a.test.ts#${testTag}]`,
+      "REPLACE MATCH:",
+      ' test("case", () => {',
+      "   const a = 1;",
+      " });",
+      '+test("case", () => {',
+      "+  const a = 2;",
+      "+});",
+    ].join("\n"),
+  });
+  assert.equal(okRes.details.status, "success", okRes.text);
+  assert.match(readFileSync(testFile, "utf8"), /const a = 2/);
+});

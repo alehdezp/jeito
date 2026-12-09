@@ -186,6 +186,45 @@ function parsePatchSection(input: string): ParsedPatch {
               );
             }
           }
+          // Multi-line block duplication guard: when a multi-line `+` block (>= 2 non-blank lines)
+          // has the exact same leading indentation, >= 10-char opening header line, and closing
+          // delimiter as the immediately preceding or following multi-line `' '` context block
+          // (excluding repeatable test/JSX tag wrappers), the caller omitted `-` on the block.
+          if (nonBlankPlus.length >= 2) {
+            const REPEATABLE_WRAPPER_RE = /^(?:(?:it|test|describe)\s*\(|<[A-Za-z])/;
+            const leadingWs = (s: string) => (/^[ \t]*/.exec(s)?.[0] ?? "");
+            const plusFirst = nonBlankPlus[0]!.text;
+            const plusLastTrim = nonBlankPlus[nonBlankPlus.length - 1]!.text.trim();
+            const plusHeadTrim = plusFirst.trim();
+            const checkAdjCtxBlock = (ctxSlice: Array<{ kind: string; text: string }>) => {
+              const nonBlankCtx = ctxSlice.filter(e => e.text.trim().length > 0);
+              if (nonBlankCtx.length < 2) return;
+              const ctxFirst = nonBlankCtx[0]!.text;
+              const ctxLastTrim = nonBlankCtx[nonBlankCtx.length - 1]!.text.trim();
+              if (
+                plusHeadTrim.length >= 10
+                && !REPEATABLE_WRAPPER_RE.test(plusHeadTrim)
+                && leadingWs(ctxFirst) === leadingWs(plusFirst)
+                && ctxFirst.trim() === plusHeadTrim
+                && ctxLastTrim.length > 0
+                && ctxLastTrim === plusLastTrim
+              ) {
+                throw new Error(
+                  `Line ${pendingMatch.hunk.line}: REPLACE MATCH omitted '-' on multi-line block starting with ${JSON.stringify(plusHeadTrim.slice(0, 60))}, which would duplicate the block instead of replacing it. Prefix removed lines with '-'.`,
+                );
+              }
+            };
+            if (ei > 0 && entries[ei - 1]?.kind === " ") {
+              let ctxStart = ei - 1;
+              while (ctxStart > 0 && entries[ctxStart - 1]?.kind === " ") ctxStart--;
+              checkAdjCtxBlock(entries.slice(ctxStart, ei));
+            }
+            if (runEnd + 1 < entries.length && entries[runEnd + 1]?.kind === " ") {
+              let ctxEnd = runEnd + 1;
+              while (ctxEnd + 1 < entries.length && entries[ctxEnd + 1]?.kind === " ") ctxEnd++;
+              checkAdjCtxBlock(entries.slice(runEnd + 1, ctxEnd + 1));
+            }
+          }
           ei = runEnd;
         }
         const lastCtxLine = ctxRows[ctxRows.length - 1] ?? "";
