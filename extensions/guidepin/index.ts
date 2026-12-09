@@ -30,6 +30,7 @@ import {
   createAlignmentFrictionTracker,
   createDuplicateSpinTracker,
   createTwoStrikeTracker,
+  detectSiblingWorktreeDivergence,
   detectStrategicIgnition,
   formatCount,
   isAlignmentCheckEnabled,
@@ -117,6 +118,8 @@ export function isSteerOrAutomatedWakeText(text: string): boolean {
     /^\s*\/steer\b/i.test(text) ||
     /^\s*steer:/i.test(text) ||
     /^\s*Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)\b/.test(text) ||
+    /^\s*Persistent specialist\s+"[^"]+"\s+completed\b/.test(text) ||
+    /^\s*Delegated task\s+\S+.*\[(?:completed|failed|cancelled)\]/i.test(text) ||
     /^\s*Continue from where you left off\.\s+The previous attempt was cut off by a stalled provider stream\b/.test(text) ||
     text.includes("<subagent_report ") ||
     text.trimStart().startsWith(COMPLETION_CLAIM_GATE_TAG) ||
@@ -777,6 +780,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
   let lastObservedCompressedMarkers = 0;
   let inTurnRehydratedCompressCount = 0;
   let emittedParentMountNotice = false;
+  let emittedWorktreeSightNotice = false;
   let nudgedForUserTurn = false;
   let emittedSubagentVerifyForTurn = false;
   let beforeSettleHandledForRun = false;
@@ -819,6 +823,7 @@ export default function promptRuntime(pi: ExtensionAPI) {
     alignmentTracker.restoreFromBranchEntries(initialEntries, isSteerOrAutomatedWakeText);
     lastObservedCompressedMarkers = countCompressedMarkers(initialEntries);
     emittedParentMountNotice = initialEntries.some((e) => e?.customType === PARENT_FRAMES_MOUNTED_ENTRY_TYPE);
+    emittedWorktreeSightNotice = initialEntries.some((e) => e?.type === "message" && e.message?.role === "assistant");
     pendingCompletionNudge = null;
     try {
       const agentDir = resolveAgentDir();
@@ -991,9 +996,16 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (addLens) parts.push(INPUT_REMINDER);
     const strategicIgnition =
       isGenuineUserTurn && !isAutoOrSteer && isStrategicIgnitionEnabled()
-        ? detectStrategicIgnition(prompt)
+        ? detectStrategicIgnition(prompt, { modelId: curModelId })
         : undefined;
     if (strategicIgnition) parts.push(strategicIgnition.cue);
+    if (isGenuineUserTurn && !isAutoOrSteer && !emittedWorktreeSightNotice) {
+      emittedWorktreeSightNotice = true;
+      if (process.env.JEITO_WORKTREE_SIGHT !== "0") {
+        const wtSight = detectSiblingWorktreeDivergence(ctx?.cwd);
+        if (wtSight) parts.push(wtSight);
+      }
+    }
     const alignmentCheck =
       isGenuineUserTurn && !isAutoOrSteer && isAlignmentCheckEnabled()
         ? alignmentTracker.observeUserTurn(prompt)

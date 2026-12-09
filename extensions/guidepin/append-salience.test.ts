@@ -1697,3 +1697,38 @@ test("Slice C: [subagent-verify] situational anchor fires once per turn on eval/
     });
   });
 });
+
+test("EXP-034: model-profiled cognitive counter-steering rewrites turn completion on wicked inquiry & quoted-baseline demolition while filtering T3 async wakes", async () => {
+  const { isSteerOrAutomatedWakeText } = await import("./index.ts");
+  const { isSubagentEvalOrResearchWakeText, resolveModelCognitiveProfile } = await import("./append-salience.ts");
+
+  // 1. T3 Code async wakeup & persistent specialist completions are recognized as automated wakes (never human prompts)
+  const t3Wake = "Delegated task node:delegated-task:abc (Council-Lead-Opus) [completed]:\nAudit findings at src/app.ts:42";
+  assert.equal(isSteerOrAutomatedWakeText(t3Wake), true);
+  assert.equal(isSubagentEvalOrResearchWakeText(t3Wake), true);
+  assert.equal(isSteerOrAutomatedWakeText('Persistent specialist "council-skeptic" completed task 123'), true);
+
+  // 2. Per-model profiles distinguish Neon (rl_benchmark_efficiency), Carbon (formal_abstraction), and Opus (epistemic_restraint_conservatism)
+  assert.equal(resolveModelCognitiveProfile("antigravity/gemini-4-neon")?.biasClass, "rl_benchmark_efficiency");
+  assert.equal(resolveModelCognitiveProfile("gemini-4-carbon")?.biasClass, "formal_abstraction");
+  assert.equal(resolveModelCognitiveProfile("claude-opus-5-5")?.biasClass, "epistemic_restraint_conservatism");
+
+  // 3. Wicked slogan/psychological inquiry triggers Neon Deep-Inquiry counter-steering while keeping mechanical fixes 100% silent
+  const sloganPrompt = 'What do you think from the psychologically marketing approach of this phrase: "travel app everyone hopes it to be/deserve"? Why is every instruction and guideline failing agents?';
+  const neonMatch = detectStrategicIgnition(sloganPrompt, { modelId: "gemini-4-neon" });
+  assert.ok(neonMatch);
+  assert.equal(neonMatch.kind, "wicked_inquiry");
+  assert.equal(neonMatch.modelProfileId, "gemini-4-neon");
+  assert.match(neonMatch.cue, /DO NOT CLOSE INTO A SOLUTION BLUEPRINT/);
+  assert.match(neonMatch.cue, /Both Halves Now, Zero Flattery/);
+
+  // 4. Quoted baseline demolition overrides pasted 'read-only until approved' boilerplate inside the quoted plan
+  const destroyPrompt = "I need you to take this plan, destroy it completely!\n\n## Mission\nWork read-only until approved. Phase 1: research Binet & Field and spawn 3 Council seats.";
+  const quotedMatch = detectStrategicIgnition(destroyPrompt, { modelId: "gemini-4-neon" });
+  assert.ok(quotedMatch);
+  assert.equal(quotedMatch.kind, "quoted_baseline_demolition");
+  assert.match(quotedMatch.cue, /FAILED EXHIBIT to dissect/);
+
+  // 5. Mechanical bugfix on Neon remains 100% silent (0 overhead on clear execution)
+  assert.equal(detectStrategicIgnition("Fix the off-by-one bug in src/router.ts line 18", { modelId: "gemini-4-neon" }), undefined);
+});
