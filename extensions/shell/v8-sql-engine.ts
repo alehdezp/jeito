@@ -81,6 +81,8 @@ const SYSTEM_TABLE_SCHEMAS: Record<string, string[]> = {
   code_contracts: ["source_file", "kind", "target_symbol", "line", "col", "source_id"],
   session_frames: ["canonical_id", "tool", "kind", "slug", "preview", "bytes", "lines", "format", "is_error", "cwd", "created_at", "created_ms", "aliases"],
   trace_calls: ["file", "name", "start_line", "end_line", "count", "is_dead"],
+  docs_claims: ["frame_id", "path", "title", "lines", "read_selector", "status", "current", "superseded", "superseded_by", "score", "snippet"],
+  ui_elements: ["frame_id", "ref", "tag", "type", "name", "text", "value", "visible", "x", "y", "width", "height", "url"],
 };
 
 function quoteSqlIdent(name: string): string {
@@ -783,6 +785,137 @@ function mountTraceCallsView(
   }
 }
 
+function readStructuredFrameRows(
+  ctx: SqlEngineContext,
+  whereClause: string,
+  limit = 20,
+): Array<{ canonicalId: string; parsed: any }> {
+  const dbPaths = [ctx.framesDbPath, ctx.parentFramesDbPath].filter(
+    (p): p is string => typeof p === "string" && p.trim().length > 0 && existsSync(p),
+  );
+  const out: Array<{ canonicalId: string; parsed: any }> = [];
+  const seen = new Set<string>();
+  for (const fp of dbPaths) {
+    let roConn: DatabaseSync | null = null;
+    try {
+      roConn = new DatabaseSync(fp, { open: true, readOnly: true });
+      try { roConn.exec("PRAGMA busy_timeout = 1000;"); } catch {}
+      const rows = roConn.prepare(
+        `SELECT canonical_id, structured_json FROM frames WHERE storage != 'tombstone' AND structured_json IS NOT NULL AND (${whereClause}) ORDER BY created_ms DESC, rowid DESC LIMIT ${Math.max(1, Math.floor(limit))}`,
+      ).all() as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const cid = String(r.canonical_id ?? "");
+        if (!cid || seen.has(cid)) continue;
+        seen.add(cid);
+        try {
+          const parsed = JSON.parse(String(r.structured_json ?? ""));
+          if (parsed && typeof parsed === "object") out.push({ canonicalId: cid, parsed });
+        } catch {}
+      }
+    } catch {
+    } finally {
+      if (roConn) {
+        try { roConn.close(); } catch {}
+      }
+    }
+  }
+  return out;
+}
+
+function mountDocsClaimsView(
+  db: DatabaseSync,
+  ctx: SqlEngineContext,
+  schemas: LoadedTableSchema[],
+): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS docs_claims (
+      frame_id TEXT, path TEXT, title TEXT, lines TEXT, read_selector TEXT,
+      status TEXT, current INTEGER, superseded INTEGER, superseded_by TEXT, score REAL, snippet TEXT
+    );
+  `);
+  schemas.push({ name: "docs_claims", columns: [...SYSTEM_TABLE_SCHEMAS.docs_claims!] });
+  const frames = readStructuredFrameRows(ctx, "tool = 'docs_search'", 20);
+  if (frames.length === 0) return;
+  const ins = db.prepare(
+    "INSERT INTO docs_claims (frame_id, path, title, lines, read_selector, status, current, superseded, superseded_by, score, snippet) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  );
+  try {
+    db.exec("BEGIN");
+    for (const { canonicalId, parsed } of frames) {
+      const hits = Array.isArray(parsed?.hits) ? parsed.hits : [];
+      for (const h of hits) {
+        if (!h || typeof h !== "object") continue;
+        const isSuperseded = Boolean(h.superseded || h.status === "superseded" || h.current === false);
+        ins.run(
+          toSqliteCell(canonicalId),
+          toSqliteCell(h.path ?? null),
+          toSqliteCell(h.title ?? null),
+          toSqliteCell(h.lines ?? null),
+          toSqliteCell(h.read_selector ?? h.selector ?? h.path ?? null),
+          toSqliteCell(h.status ?? (isSuperseded ? "superseded" : "active")),
+          isSuperseded ? 0 : 1,
+          isSuperseded ? 1 : 0,
+          toSqliteCell(h.supersededBy ?? null),
+          typeof h.score === "number" ? h.score : null,
+          toSqliteCell(h.snippet ?? null),
+        );
+      }
+    }
+    db.exec("COMMIT");
+  } catch {
+    try { db.exec("ROLLBACK"); } catch {}
+  }
+}
+
+function mountUiElementsView(
+  db: DatabaseSync,
+  ctx: SqlEngineContext,
+  schemas: LoadedTableSchema[],
+): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ui_elements (
+      frame_id TEXT, ref TEXT, tag TEXT, type TEXT, name TEXT, text TEXT, value TEXT,
+      visible INTEGER, x REAL, y REAL, width REAL, height REAL, url TEXT
+    );
+  `);
+  schemas.push({ name: "ui_elements", columns: [...SYSTEM_TABLE_SCHEMAS.ui_elements!] });
+  const frames = readStructuredFrameRows(ctx, "tool LIKE 'ego%' OR structured_json LIKE '%\"elements\":%'", 12);
+  if (frames.length === 0) return;
+  const ins = db.prepare(
+    "INSERT INTO ui_elements (frame_id, ref, tag, type, name, text, value, visible, x, y, width, height, url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  );
+  try {
+    db.exec("BEGIN");
+    for (const { canonicalId, parsed } of frames) {
+      const auditObj = parsed?.value?.audit ?? parsed?.audit ?? parsed?.value ?? parsed;
+      const elements = Array.isArray(auditObj?.elements) ? auditObj.elements : [];
+      const url = auditObj?.url ?? parsed?.url ?? null;
+      for (const el of elements) {
+        if (!el || typeof el !== "object") continue;
+        const rect = el.rect && typeof el.rect === "object" ? el.rect : {};
+        ins.run(
+          toSqliteCell(canonicalId),
+          toSqliteCell(el.ref ?? null),
+          toSqliteCell(el.tag ?? null),
+          toSqliteCell(el.type ?? null),
+          toSqliteCell(el.name ?? null),
+          toSqliteCell(el.text ?? el.label ?? null),
+          toSqliteCell(el.value ?? null),
+          el.visible === false ? 0 : 1,
+          typeof rect.x === "number" ? rect.x : null,
+          typeof rect.y === "number" ? rect.y : null,
+          typeof rect.width === "number" ? rect.width : null,
+          typeof rect.height === "number" ? rect.height : null,
+          toSqliteCell(url),
+        );
+      }
+    }
+    db.exec("COMMIT");
+  } catch {
+    try { db.exec("ROLLBACK"); } catch {}
+  }
+}
+
 // ============================================================================
 // Auto-Loading Single-Quoted File Literals (`FROM 'path/to/data.json'`)
 // ============================================================================
@@ -1111,6 +1244,8 @@ function executeSqlCore(
       const needsGraph = /\b(?:code_symbols|code_edges|code_contracts)\b/i.test(rewrittenQuery);
       const needsFrames = /\bsession_frames\b/i.test(rewrittenQuery);
       const needsTrace = /\btrace_calls\b/i.test(rewrittenQuery);
+      const needsDocsClaims = /\bdocs_claims\b/i.test(rewrittenQuery);
+      const needsUiElements = /\bui_elements\b/i.test(rewrittenQuery);
       if (needsGraph) {
         mountGraphViewsSnapshotSafe(db, ctx, schemas);
       }
@@ -1119,6 +1254,12 @@ function executeSqlCore(
       }
       if (needsTrace) {
         mountTraceCallsView(db, ctx, schemas);
+      }
+      if (needsDocsClaims) {
+        mountDocsClaimsView(db, ctx, schemas);
+      }
+      if (needsUiElements) {
+        mountUiElementsView(db, ctx, schemas);
       }
     }
 

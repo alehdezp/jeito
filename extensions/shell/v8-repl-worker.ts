@@ -42,6 +42,7 @@ import { V8FramesBridge } from "./v8-frames-bridge.ts";
 import {
   getLazyDecimal,
   getLazyFastCheck,
+  runProbeDisagree,
   runProbeFuzz,
   runVerifyPerturb,
 } from "./v8-fuzz-and-perturb.ts";
@@ -4478,6 +4479,10 @@ export class V8ReplEngine {
         if (reserved.handled) return reserved.value;
         if (typeof prop !== "string") return undefined;
         return async (...args: unknown[]) => {
+          if (prop === "disagree") {
+            const activeCwd = evalAls.getStore()?.cwd || engine.defaultCwd;
+            return await runProbeDisagree(args[0], args[1], args[2], args[3] as any, { cwd: activeCwd });
+          }
           let payloadArgs: unknown[] = args;
           if (prop === "race") {
             // Native V8 async closures mode: verify.race([() => fnA(), () => fnB()], opts?)
@@ -4760,6 +4765,12 @@ export class V8ReplEngine {
             : Reflect.get(t, prop);
         }
         if (typeof prop !== "string") return undefined;
+        if (prop === "disagree") {
+          return async (fnA: unknown, fnB: unknown, inputsOrArb?: unknown, maybeOpts?: Record<string, unknown>) => {
+            const activeCwd = evalAls.getStore()?.cwd || engine.defaultCwd;
+            return await runProbeDisagree(fnA, fnB, inputsOrArb, maybeOpts as any, { cwd: activeCwd });
+          };
+        }
         if (prop === "fuzz") {
           return async (targetOrFn?: unknown, arbitrariesOrOpts?: unknown, maybeOpts?: Record<string, unknown>) => {
             const activeCwd = evalAls.getStore()?.cwd || engine.defaultCwd;

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { executeIntentPin, executeIntentPoke, executeIntentSpar, extractSessionIntentSpine } from "./codemode-council.ts";
+import { getLazyFastCheck, runProbeDisagree } from "./v8-fuzz-and-perturb.ts";
+import { runGlobalSql } from "./v8-sql-engine.ts";
 import { attachSqlDecorator, decorateRawOutputResult } from "./v8-tool-decorators.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -302,4 +304,72 @@ test("6. Auto-folded >3.5 KB subagent reports pull Honest Counter-Check above th
     { reportText: report },
   );
   assert.match(footer, /\[Helper claim — NOT founder authority/);
+});
+
+test("7. Cycle 4 Symbiosis: probe.disagree shrinks/queries exact disagreement witnesses (.witnesses.sql) and sql() auto-mounts docs_claims & ui_elements", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "jeito-c4-symbiosis-"));
+  const sessId = `c4-sym-${Date.now()}`;
+  const ctx = { cwd: work, sessionManager: { getSessionId: () => sessId } };
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  // 1. Dataset disagreement witnesses + instant .witnesses.sql()
+  const rows = [
+    { id: "acct_1", cents: 45, pct: 30 },
+    { id: "acct_2", cents: 100, pct: 20 },
+  ];
+  const floatModel = (r) => Math.round(r.cents * (1 - r.pct / 100));
+  const exactModel = (r) => Math.floor((r.cents * (100 - r.pct) + 50) / 100);
+  const diffRows = await runProbeDisagree(floatModel, exactModel, rows);
+  assert.equal(diffRows.equivalent, false);
+  assert.equal(diffRows.disagreeCount, 1);
+  assert.equal(diffRows.firstWitness.outA, 31);
+  assert.equal(diffRows.firstWitness.outB, 32);
+  assert.equal(diffRows.witnesses.sql("SELECT outA, outB FROM t").length, 1);
+
+  // 2. fast-check arbitrary shrinking finds minimal boundary witness
+  const fc = getLazyFastCheck();
+  const shrunk = await runProbeDisagree(
+    (n) => (n > 80 ? "hold" : "sign"),
+    (n) => (n >= 50 ? "hold" : "sign"),
+    fc.integer({ min: 0, max: 500 }),
+    { numRuns: 200, seed: 42 },
+  );
+  assert.equal(shrunk.equivalent, false);
+  assert.equal(shrunk.firstWitness.input, 50);
+  // 3. Zero-glue live SQL virtual tables `docs_claims` & `ui_elements` from FrameStore
+  const evidenceStore = getEvidenceStore(ctx, sessId);
+  evidenceStore.record({
+    kind: "tool",
+    tool: "docs_search",
+    trust: "tool",
+    payload: "RB-014 active",
+    structuredJson: {
+      hits: [
+        { path: "docs/adr/ADR-002.md", title: "Old Retry", status: "superseded", current: false, superseded: true, supersededBy: "docs/RB-014.md", score: 8.1, snippet: "max_attempts=5" },
+        { path: "docs/RB-014.md", title: "Active Runbook", status: "active", current: true, superseded: false, score: 14.2, snippet: "max_attempts=4" },
+      ],
+    },
+  });
+  evidenceStore.record({
+    kind: "tool",
+    tool: "ego",
+    trust: "tool",
+    payload: "audit",
+    structuredJson: {
+      url: "http://127.0.0.1:4173",
+      elements: [
+        { ref: "@e1", tag: "button", text: "Sign On-Site", visible: true, rect: { x: 16, y: 200, width: 358, height: 48 } },
+        { ref: "@e2", tag: "div", text: "Overflow Banner", visible: true, rect: { x: 16, y: 260, width: 410, height: 32 } },
+      ],
+    },
+  });
+
+  const sqlCtx = { cwd: work, framesDbPath: evidenceStore.dbPath };
+  const activeDocs = runGlobalSql("SELECT path, snippet FROM docs_claims WHERE current = 1", undefined, undefined, sqlCtx);
+  assert.equal(activeDocs.length, 1);
+  assert.equal(activeDocs[0].path, "docs/RB-014.md");
+
+  const mobileOverflow = runGlobalSql("SELECT ref, text, x + width AS right_edge FROM ui_elements WHERE x + width > 390", undefined, undefined, sqlCtx);
+  assert.equal(mobileOverflow.length, 1);
+  assert.equal(mobileOverflow[0].ref, "@e2");
 });

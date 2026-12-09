@@ -23,7 +23,7 @@ import type * as FastCheckType from "fast-check";
 import type * as TsType from "typescript";
 import { isSecretWorkspacePath, redactSecretsText } from "./secret-redactor.ts";
 import { computeLineDiffHunks } from "./v8-patch-object.ts";
-import { parseUnifiedDiffText, splitLogicalLines } from "./v8-tool-decorators.ts";
+import { attachSqlDecorator, parseUnifiedDiffText, splitLogicalLines } from "./v8-tool-decorators.ts";
 import { applySafeTwinOverlayEntry, runShellWithGroupTimeout } from "./v8-trace-engine.ts";
 
 const nodeRequire = createRequire(import.meta.url);
@@ -506,6 +506,166 @@ export async function runProbeFuzz(
     counterexamplePath: typeof runDetails.counterexamplePath === "string" ? runDetails.counterexamplePath : null,
     error: errMsg,
     durationMs,
+  };
+}
+
+export interface DisagreementWitness {
+  index: number;
+  input: unknown;
+  outA: unknown;
+  outB: unknown;
+}
+
+export interface ProbeDisagreeOptions {
+  numRuns?: number;
+  maxWitnesses?: number;
+  seed?: number;
+  timeoutMs?: number;
+  spreadTuple?: boolean;
+  cwd?: string;
+}
+
+export interface ProbeDisagreeResult {
+  ok: true;
+  equivalent: boolean;
+  totalChecked: number;
+  disagreeCount: number;
+  firstWitness: DisagreementWitness | null;
+  witnesses: DisagreementWitness[];
+  durationMs: number;
+}
+
+function canonicalCompareKey(v: unknown): string {
+  if (v === undefined) return "__undef__";
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return "__NaN__";
+    if (Object.is(v, -0)) return "0";
+  }
+  if (typeof v === "bigint") return `${v.toString()}n`;
+  try {
+    return JSON.stringify(v, (_k, val) => {
+      if (typeof val === "bigint") return `${val.toString()}n`;
+      if (val && typeof val === "object" && !Array.isArray(val)) {
+        const sorted: Record<string, unknown> = {};
+        for (const key of Object.keys(val as Record<string, unknown>).sort()) {
+          sorted[key] = (val as Record<string, unknown>)[key];
+        }
+        return sorted;
+      }
+      return val;
+    });
+  } catch {
+    return String(v);
+  }
+}
+
+export async function runProbeDisagree(
+  targetA: unknown,
+  targetB: unknown,
+  inputsOrArbitraries?: unknown,
+  maybeOpts?: ProbeDisagreeOptions,
+  ctx?: { cwd?: string },
+): Promise<ProbeDisagreeResult> {
+  const startedAt = performance.now();
+  const fc = getLazyFastCheck();
+  const Decimal = getLazyDecimal();
+  const opts: ProbeDisagreeOptions = (maybeOpts && typeof maybeOpts === "object" ? maybeOpts : {}) as ProbeDisagreeOptions;
+  const cwd = opts.cwd || ctx?.cwd || process.cwd();
+  const maxWitnesses = Math.max(1, Math.min(200, Math.floor(Number(opts.maxWitnesses ?? 12) || 12)));
+
+  const resolveCallable = async (t: unknown, labelName: string): Promise<Function> => {
+    if (typeof t === "function") return t;
+    if (typeof t === "string") {
+      const trimmed = t.trim();
+      if (/^(?:async\s+)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)/.test(trimmed)) {
+        const compiled = compileOptionalPredicate(trimmed, fc, Decimal);
+        if (!compiled) throw new Error(`probe.disagree could not compile ${labelName}`);
+        return compiled;
+      }
+      const resolved = await importTargetModuleSymbol(trimmed, cwd);
+      return resolved.fn;
+    }
+    throw new TypeError(`probe.disagree expects ${labelName} to be a function or 'path/to/mod.ts::fn'`);
+  };
+
+  const fnA = await resolveCallable(targetA, "fnA");
+  const fnB = await resolveCallable(targetB, "fnB");
+  const safeInvoke = async (fn: Function, callArgs: unknown[]): Promise<unknown> => {
+    try {
+      return await fn(...callArgs);
+    } catch (err: any) {
+      return { __threw: String(err?.message ?? err) };
+    }
+  };
+
+  const witnesses: DisagreementWitness[] = [];
+  let disagreeCount = 0;
+  let totalChecked = 0;
+
+  const isArbInput =
+    inputsOrArbitraries === undefined
+    || isFastCheckArbitrary(inputsOrArbitraries)
+    || (Array.isArray(inputsOrArbitraries) && inputsOrArbitraries.length > 0 && inputsOrArbitraries.every((x) => isFastCheckArbitrary(x)));
+
+  if (!isArbInput && Array.isArray(inputsOrArbitraries)) {
+    for (let i = 0; i < inputsOrArbitraries.length; i++) {
+      const item = inputsOrArbitraries[i];
+      const callArgs = opts.spreadTuple && Array.isArray(item) ? item : [item];
+      totalChecked++;
+      const [outA, outB] = await Promise.all([safeInvoke(fnA, callArgs), safeInvoke(fnB, callArgs)]);
+      if (canonicalCompareKey(outA) !== canonicalCompareKey(outB)) {
+        disagreeCount++;
+        if (witnesses.length < maxWitnesses) {
+          witnesses.push({ index: i, input: item, outA, outB });
+        }
+      }
+    }
+  } else {
+    const arbs = resolveArbitrariesList(inputsOrArbitraries, fnA, fc);
+    const numRuns = Math.max(1, Math.min(5000, Math.floor(Number(opts.numRuns ?? 250) || 250)));
+    const timeoutMs = Math.max(20, Math.min(15_000, Math.floor(Number(opts.timeoutMs ?? 1500) || 1500)));
+    const prop = (fc.asyncProperty as any)(...arbs, async (...genInputs: unknown[]) => {
+      totalChecked++;
+      const [outA, outB] = await Promise.all([safeInvoke(fnA, genInputs), safeInvoke(fnB, genInputs)]);
+      if (canonicalCompareKey(outA) !== canonicalCompareKey(outB)) {
+        disagreeCount++;
+        const packedInput = genInputs.length === 1 ? genInputs[0] : genInputs;
+        if (witnesses.length < maxWitnesses) {
+          witnesses.push({ index: totalChecked - 1, input: packedInput, outA, outB });
+        }
+        return false;
+      }
+      return true;
+    });
+    const details = await (fc.check as any)(prop, {
+      numRuns,
+      interruptAfterTimeLimit: timeoutMs,
+      markInterruptAsFailure: false,
+      ...(typeof opts.seed === "number" && Number.isFinite(opts.seed) ? { seed: opts.seed } : {}),
+    });
+    if (details.failed && Array.isArray(details.counterexample)) {
+      const shrunkArgs = details.counterexample;
+      const [shrunkA, shrunkB] = await Promise.all([safeInvoke(fnA, shrunkArgs), safeInvoke(fnB, shrunkArgs)]);
+      const shrunkWitness: DisagreementWitness = {
+        index: 0,
+        input: shrunkArgs.length === 1 ? shrunkArgs[0] : shrunkArgs,
+        outA: shrunkA,
+        outB: shrunkB,
+      };
+      witnesses.unshift(shrunkWitness);
+      if (witnesses.length > maxWitnesses) witnesses.length = maxWitnesses;
+    }
+  }
+
+  const decoratedWitnesses = attachSqlDecorator(witnesses) as unknown as DisagreementWitness[];
+  return {
+    ok: true,
+    equivalent: disagreeCount === 0,
+    totalChecked,
+    disagreeCount,
+    firstWitness: witnesses[0] ?? null,
+    witnesses: decoratedWitnesses,
+    durationMs: Math.round((performance.now() - startedAt) * 100) / 100,
   };
 }
 
