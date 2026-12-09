@@ -155,7 +155,7 @@ export function extractConversationDialogue(sessionPath) {
   if (pendingAssistant) {
     turns.push(`### Assistant Reply ${Math.max(1, userIdx)}\n${scrubHarnessTells(pendingAssistant)}`);
   }
-  return turns.join("\n\n").slice(0, 32_000);
+  return turns.join("\n\n").slice(0, 64_000);
 }
 
 export function scrubHarnessTells(text) {
