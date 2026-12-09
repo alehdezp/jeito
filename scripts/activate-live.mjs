@@ -213,6 +213,13 @@ function buildReconciledSettings(existingSettings, stagedAggregateDir, agentDir,
         }
       } catch {}
     }
+    // Prevent legacy standalone agentDir/extensions/pi-idle-hibernate.ts from double-loading
+    // alongside jeito's built-in extensions/idle-hibernate/index.ts.
+    const legacyHibernate = resolve(agentDir, "extensions", "pi-idle-hibernate.ts");
+    if (existsSync(legacyHibernate)) {
+      const negHib = `-${legacyHibernate}`;
+      if (!nextExtensions.includes(negHib)) nextExtensions.push(negHib);
+    }
   }
   base.extensions = nextExtensions;
 

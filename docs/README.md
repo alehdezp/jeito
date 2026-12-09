@@ -20,16 +20,15 @@ Use the document that owns the question. Historical ADRs explain prior decisions
 
 | Question | Owner |
 |---|---|
+| How should I prompt, steer, spot bad/agreeable thinking, and use automatic vs. semi-automatic `jeito` capabilities day-to-day? | [`FOUNDER-OPERATING-GUIDE.md`](FOUNDER-OPERATING-GUIDE.md) |
 | Starting a fresh session to challenge, debug, or evolve `jeito` as a whole system (before reading any code)? | [`FOUNDER-VISION-AND-MISTAKES-PLAYBOOK.md`](FOUNDER-VISION-AND-MISTAKES-PLAYBOOK.md) and [`FRESH-SESSION-START-HERE.md`](FRESH-SESSION-START-HERE.md) |
 | How do I explain an extension in its README and choose its visuals? | [`extension-readme-writing.md`](extension-readme-writing.md) |
 | What is jeito and which extension should I open? | [`README.md`](../README.md) |
 | How do I install the suite or one extension from Git/a checkout? | [`getting-started.md`](getting-started.md) |
 | How do I contribute? | [`CONTRIBUTING.md`](../CONTRIBUTING.md) |
 | Which engineering invariants govern changes? | [`AGENTS.md`](../AGENTS.md) |
-| How do contributors design, evaluate, and evolve `jeito` without proxy-chasing or shell-clone regressions? | [`harness-evolution-protocol.md`](harness-evolution-protocol.md) |
-| Where are active hypotheses, idea provenance, rejected alternatives (*why not*), compression balance, and open research tracks recorded? | [`evolution/ATLAS.md`](evolution/ATLAS.md) |
-| What is the complete `5% -> 100x` organ-by-organ specification, `32K` Byte-0 `SYSTEM.md` + playbook architecture, and non-gameable `(C*, I*, V*, S*)` + `ΔH` evaluation loop? | [`evolution/HARNESS-MASTERY-SPEC.md`](evolution/HARNESS-MASTERY-SPEC.md) |
-| How do I report a vulnerability? | [`SECURITY.md`](../SECURITY.md) |
+| How do contributors design, evaluate, and evolve `jeito` (`scripts/evolve.mjs`, dual-anchor Champion Ratchet, `--mode genesis | cofounder | execution | ceiling`)? | [`harness-evolution-protocol.md`](harness-evolution-protocol.md) |
+| Where are active hypotheses, specimen clusters, lineage proofs, and historical evolution notes recorded? | [`evolution/LINEAGE.jsonl`](evolution/LINEAGE.jsonl), [`evolution/SPECIMENS.jsonl`](evolution/SPECIMENS.jsonl), and [`evolution/ATLAS.md`](evolution/ATLAS.md) |
 | What still blocks public release? | [`publication-readiness.md`](publication-readiness.md) |
 | Which third-party licenses and adaptations are present? | [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) |
 | How are optional third-party packages handled? | [`recommendations.md`](recommendations.md) |

@@ -46,6 +46,7 @@
       "./skills/clarify",
       "./skills/jeito-setup",
       "./skills/jeito-upstream-sync",
+      "./skills/partner-core",
       "./skills/port-session-to-t3",
       "./skills/continue-session-in-worktree",
       "./skills/subagent-mastery",
