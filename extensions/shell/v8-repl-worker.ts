@@ -3849,7 +3849,7 @@ export class V8ReplEngine {
             }
             if (!this.hostCall) return;
             try {
-              await this.hostCall("sh.recordFrame", {
+              const hostRecorded = await this.hostCall("sh.recordFrame", {
                 id: res.id,
                 command: res.command,
                 exitCode: res.exitCode,
@@ -3859,6 +3859,10 @@ export class V8ReplEngine {
                 durationMs: res.durationMs,
                 cwd: boundCwd,
               });
+              const savedCellId = (hostRecorded as any)?.value?.savedCellId;
+              if (typeof savedCellId === "string" && savedCellId) {
+                res.id = savedCellId;
+              }
             } catch {}
           };
           const baseSh = createSh({ cwd: this.defaultCwd, onComplete: (res) => recordShFrame(res, this.defaultCwd) });

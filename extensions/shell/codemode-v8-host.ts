@@ -304,12 +304,13 @@ export function createV8ReplHostToolHandler(opts: {
   resolveBridgeOp: BridgeResolver;
   libStore: CodemodeLibStore;
   evidenceStore?: EvidenceStore;
+  session?: any;
   capabilityLedger?: { record: (callKey: string, cap: string) => void };
   lspCollector?: SubCallLspCollector;
   verifyCollector?: SubCallVerifyCollector;
   callKey?: string;
 }): V8ReplHostToolHandler {
-  const { execCtx, cwd, signal, resolveBridgeOp, libStore, evidenceStore, capabilityLedger, lspCollector, verifyCollector, callKey } = opts;
+  const { execCtx, cwd, signal, resolveBridgeOp, libStore, evidenceStore, session, capabilityLedger, lspCollector, verifyCollector, callKey } = opts;
   let liveRunSeq = 0;
 
   return async (tool: string, args: unknown) => {
@@ -318,6 +319,21 @@ export function createV8ReplHostToolHandler(opts: {
       if (tool === "sh.recordFrame") {
         const rec = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
         if (callKey) capabilityLedger?.record(callKey, "bash");
+        const cmdText = typeof rec.command === "string" ? rec.command : "";
+        let savedCellId: string | undefined;
+        if (cmdText.trim().includes("\n") && typeof session?.makeBody === "function") {
+          try {
+            const sid = execCtx?.sessionManager?.getSessionId?.();
+            if (sid && typeof session.setSessionId === "function") {
+              session.setSessionId(sid);
+            }
+            const savedBody = session.makeBody(cmdText, { save: true });
+            if (savedBody && typeof savedBody.id === "string") {
+              savedCellId = savedBody.id;
+            }
+          } catch {}
+        }
+        const effectiveShId = savedCellId ?? rec.id;
         const output = typeof rec.output === "string"
           ? rec.output
           : [typeof rec.stdout === "string" ? rec.stdout : "", typeof rec.stderr === "string" ? rec.stderr : ""]
@@ -327,18 +343,21 @@ export function createV8ReplHostToolHandler(opts: {
         if (verifyCollector && typeof rec.command === "string") {
           verifyCollector.recordShell(rec.command, exitCodeNum, rec.cwd);
         }
+        let recordedFrameId: string | undefined;
         if (evidenceStore) {
           try {
-            evidenceStore.record({
+            const aliases = ["last:bash"];
+            if (savedCellId) aliases.push(savedCellId);
+            const fRec = evidenceStore.record({
               kind: "tool",
               tool: "bash",
-              aliases: ["last:bash"],
+              aliases,
               trust: "tool",
               payload: output || "(no output)",
               isError: exitCodeNum !== 0,
               ...(typeof rec.command === "string" && rec.command ? { inputText: rec.command } : {}),
               structuredJson: {
-                id: rec.id,
+                id: effectiveShId,
                 command: rec.command,
                 exitCode: rec.exitCode,
                 stdout: rec.stdout,
@@ -347,12 +366,17 @@ export function createV8ReplHostToolHandler(opts: {
                 durationMs: rec.durationMs,
               },
             });
+            recordedFrameId = fRec?.id;
           } catch {}
         }
         const liveId = `r_live_${++liveRunSeq}`;
         return {
           ok: true,
-          value: { recorded: true },
+          value: {
+            recorded: true,
+            ...(savedCellId ? { savedCellId } : {}),
+            ...(recordedFrameId ? { frameId: recordedFrameId } : {}),
+          },
           runId: liveId,
           latestRun: {
             id: liveId,

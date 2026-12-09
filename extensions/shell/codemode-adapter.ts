@@ -5442,6 +5442,56 @@ function buildCodemodeExecContext(
         const forwardedOpts = opts.cwdOverride
           ? { ...callOpts, cwd: opts.cwdOverride, insideCodemode: true }
           : { ...callOpts, insideCodemode: true };
+        const SKIP_SUBCALL_FRAME_TOOLS = new Set(["codemode", "compress", "decompress", "acp_status", "search_context"]);
+        const recordSubCallFrame = (toolName: string, callArgs: any, toolRes: any) => {
+          if (!opts.evidenceStore || SKIP_SUBCALL_FRAME_TOOLS.has(toolName)) return;
+          try {
+            const sc = toolRes?.result?.structuredContent;
+            const textOut = Array.isArray(toolRes?.result?.content)
+              ? toolRes.result.content
+                  .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+                  .map((b: any) => b.text)
+                  .join("\n")
+              : "";
+            const output = typeof sc?.output === "string"
+              ? sc.output
+              : (typeof sc?.text === "string" && sc.text.length >= textOut.length ? sc.text : textOut);
+            const inputSummary = typeof callArgs?.command === "string"
+              ? callArgs.command
+              : (typeof callArgs?.path === "string"
+                  ? callArgs.path
+                  : (typeof callArgs?.pattern === "string"
+                      ? callArgs.pattern
+                      : (typeof callArgs?.target === "string"
+                          ? callArgs.target
+                          : (typeof callArgs?.query === "string" ? callArgs.query : undefined))));
+            const isWebUntrusted = toolName === "web_fetch" || toolName === "web_search" || toolName === "web_answer";
+            const isErr = Boolean(toolRes?.isError || toolRes?.result?.isError);
+            const aliases = [`last:${toolName}`];
+            if (toolName === "bash" && typeof sc?.bodyId === "string" && /^sh-\d+$/i.test(sc.bodyId)) {
+              aliases.push(sc.bodyId.toLowerCase());
+            }
+            const frameRec = opts.evidenceStore.record({
+              kind: "tool",
+              tool: toolName,
+              aliases,
+              trust: isWebUntrusted ? "untrusted_web" : "tool",
+              payload: output || "(no output)",
+              isError: isErr,
+              ...(inputSummary ? { inputText: inputSummary } : {}),
+              ...(sc !== undefined ? { structuredJson: sc } : {}),
+            });
+            if (frameRec?.id && sc && typeof sc === "object" && !Array.isArray(sc)) {
+              try {
+                Object.defineProperty(sc, "_frameId", {
+                  value: frameRec.id,
+                  enumerable: false,
+                  configurable: true,
+                });
+              } catch {}
+            }
+          } catch {}
+        };
         if (opts.replay && READ_ONLY_REPLAY_TOOLS.has(name)) {
           const replayCellId = opts.replay.getCellId();
           const callIndex = opts.replay.nextCallIndex();
@@ -5460,6 +5510,7 @@ function buildCodemodeExecContext(
           if (replayCellId && !res?.isError && !res?.result?.isError) {
             opts.replay.journal.record(replayCellId, { callIndex, toolName: name, argsHash, result: res });
           }
+          recordSubCallFrame(name, forwardedArgs, res);
           return res;
         }
         const res = await ctx.executeTool(name, forwardedArgs, forwardedOpts);
@@ -5482,28 +5533,7 @@ function buildCodemodeExecContext(
             Boolean(res?.isError || res?.result?.isError),
           );
         }
-        if (name === "bash" && opts.evidenceStore) {
-          try {
-            const sc = res?.result?.structuredContent;
-            const textOut = Array.isArray(res?.result?.content)
-              ? res.result.content
-                  .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-                  .map((b: any) => b.text)
-                  .join("\n")
-              : "";
-            const output = typeof sc?.output === "string" ? sc.output : textOut;
-            const cmdStr = typeof forwardedArgs?.command === "string" ? forwardedArgs.command : undefined;
-            opts.evidenceStore.record({
-              kind: "tool",
-              tool: "bash",
-              aliases: ["last:bash"],
-              trust: "tool",
-              payload: output || "(no output)",
-              ...(cmdStr ? { inputText: cmdStr } : {}),
-              ...(sc !== undefined ? { structuredJson: sc } : {}),
-            });
-          } catch {}
-        }
+        recordSubCallFrame(name, forwardedArgs, res);
         return res;
       },
     };
@@ -6928,6 +6958,7 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           resolveBridgeOp: (op) => resolveBridgeHandler(getCodemodeBridge(), op),
           libStore,
           evidenceStore,
+          session,
           capabilityLedger,
           lspCollector: subCallLspCollector,
           verifyCollector: subCallVerifyCollector,

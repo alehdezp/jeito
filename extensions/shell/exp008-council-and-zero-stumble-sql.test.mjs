@@ -3,6 +3,12 @@ import test from "node:test";
 
 import { executeIntentPin, executeIntentPoke, executeIntentSpar, extractSessionIntentSpine } from "./codemode-council.ts";
 import { attachSqlDecorator, decorateRawOutputResult } from "./v8-tool-decorators.ts";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createCodemodeAdapter, installScratchCellBridge } from "./codemode-adapter.ts";
+import { getEvidenceStore } from "./codemode-evidence.ts";
+import { ShellSession } from "./shell-session.ts";
 
 test("1. Zero-stumble SQL & data handles expose .columns / .schema and suggest closest column on Wall-01 style miss", () => {
   const jsonlBody = [
@@ -175,4 +181,91 @@ test("4. Pure Intent Carrier (intent.pin / intent.current) blocks plan-smuggling
   assert.equal(sparWithAttach.ok, true);
   assert.deepEqual(sparWithAttach.attachedHandles, ["web:1", "intent:current"]);
   assert.ok(seen.every((s) => s.prompt.includes("negative prorated refunds represent mid-cycle downgrades")));
+});
+
+test("5. codemode records nested sub-calls individually in FrameStore and saves multiline sh(...) scripts as editable sh-N scratch cells", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "jeito-cm-subframes-"));
+  const session = new ShellSession({}, { root: work });
+  const sessId = `subframes-${Date.now()}`;
+  t.after(() => {
+    session.dispose();
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  writeFileSync(join(work, "alpha.txt"), "needle-one\nneedle-two\n", "utf8");
+  const fakeNative = {
+    name: "codemode",
+    description: "codemode",
+    parameters: { type: "object", properties: { code: { type: "string" } } },
+    execute: async () => ({ content: [{ type: "text", text: "unused" }] }),
+  };
+  const adapter = createCodemodeAdapter(fakeNative, session, {
+    sessionKey: `subframes-key-${Date.now()}`,
+    defaultInterpreter: "v8",
+  });
+  const scratchBridge = installScratchCellBridge({ session });
+
+  const ctx = {
+    cwd: work,
+    sessionManager: { getSessionId: () => sessId },
+    executeTool: async (name, args) => {
+      if (name === "grep") {
+        return {
+          isError: false,
+          result: {
+            content: [{ type: "text", text: `alpha.txt:1: ${args.pattern}` }],
+            structuredContent: { ok: true, totalMatches: 1, matches: [{ path: "alpha.txt", line: 1, text: "needle-one" }] },
+          },
+        };
+      }
+      if (name === "read") {
+        return {
+          isError: false,
+          result: {
+            content: [{ type: "text", text: "[alpha.txt#12345678]\n1:needle-one" }],
+            structuredContent: { ok: true, path: "alpha.txt", hash: "12345678", text: "1:needle-one", rawText: "needle-one" },
+          },
+        };
+      }
+      throw new Error(`unexpected tool ${name}`);
+    },
+  };
+
+  const cmRes = await adapter.execute(
+    "cm-sub-1",
+    {
+      code: [
+        'const g = await grep("needle-one");',
+        'const r = await read("alpha.txt");',
+        'const s = await sh("# multi-line runner\\nalpha=hello\\nprintf \'%s\' \\"$alpha\\"");',
+        "return { grepMatches: g.totalMatches, readHash: r.hash, shId: s.id, shOut: s.output.trim() };",
+      ].join("\n"),
+    },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.notEqual(cmRes.isError, true, cmRes.content?.[0]?.text);
+
+  const evidenceStore = getEvidenceStore(ctx, sessId);
+  // 1. Both nested `grep` and nested `read` sub-calls are individually retrievable from FrameStore!
+  const lastGrep = evidenceStore.get("last:grep");
+  const lastRead = evidenceStore.get("last:read");
+  assert.equal(lastGrep.ok, true, JSON.stringify(lastGrep));
+  assert.match(JSON.stringify(lastGrep.value), /needle-one/);
+  assert.equal(lastRead.ok, true, JSON.stringify(lastRead));
+  assert.match(JSON.stringify(lastRead.value), /12345678/);
+  const cellRead = scratchBridge.readCell("sh-1", ctx);
+  assert.equal(cellRead.ok, true, JSON.stringify(cellRead));
+  assert.match(cellRead.code, /alpha=hello/);
+
+  const patched = await scratchBridge.patchCell({
+    id: "sh-1",
+    expectedHash: cellRead.hash,
+    patchBody: "REPLACE MATCH:\n-alpha=hello\n+alpha=patched_world",
+    ctx,
+  });
+  assert.equal(patched.ok, true, patched.error);
+  assert.equal(patched.id, "sh-2");
+  assert.match(patched.code, /alpha=patched_world/);
 });
