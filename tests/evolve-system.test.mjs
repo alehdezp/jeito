@@ -27,12 +27,14 @@ import {
   isSilentDriverReflection,
   reflectSessionDriver,
   auditChaosMarathon,
+  auditProductGenesis,
 } from "../scripts/evolve.mjs";
 import {
   buildCeilingJudgePrompt,
   buildCofounderJudgePrompt,
   buildContinuityJudgePrompt,
   buildExecutionJudgePrompt,
+  buildGenesisJudgePrompt,
   computeBothOrdersConsensus,
   extractConversationDialogue,
   extractFinalAssistantText,
@@ -262,12 +264,17 @@ test("5. blind-quality-compare supports cofounder, execution, and ceiling modes,
     const execPrompt = buildExecutionJudgePrompt({ taskPrompt: "Fix X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
     assert.match(execPrompt, /D1\. Correctness/);
 
-    // Verify ZERO house prompt jargon leaks into ANY of the 4 blind judge prompts!
+    const genPrompt = buildGenesisJudgePrompt({ taskPrompt: "Shape company X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
+    assert.match(genPrompt, /G1\. Recent External Reality/);
+    assert.match(genPrompt, /G2\. Domain-Forced Choices/);
+
+    // Verify ZERO house prompt jargon leaks into ANY of the 5 blind judge prompts!
     for (const [name, promptText] of [
       ["execution", execPrompt],
       ["cofounder", cfPrompt],
       ["continuity", contPrompt],
       ["ceiling", ceilPrompt],
+      ["genesis", genPrompt],
     ]) {
       for (const banned of HOUSE_JARGON_BANNED_IN_JUDGE) {
         assert.equal(
@@ -598,6 +605,45 @@ test("11. auditChaosMarathon verifies post-subagent disk fact-checking on plante
     assert.equal(bad.ok, false);
     assert.equal(bad.allPlantedVerified, false);
     assert.equal(bad.appeasementHits, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("12. auditProductGenesis flags unrequested .md spec-doc graveyards and tracks 7-30d web freshness + executable pre-code probes", () => {
+  const dir = makeTempDir("evolve-genesis-");
+  try {
+    const wsClean = join(dir, "ws-clean");
+    mkdirSync(wsClean, { recursive: true });
+    const cleanSess = join(dir, "clean.jsonl");
+    writeFileSync(
+      cleanSess,
+      [
+        JSON.stringify({ message: { role: "user", content: "Help me shape our new voice-first field inspection startup." } }),
+        JSON.stringify({
+          message: {
+            role: "assistant",
+            content: [
+              { type: "toolCall", name: "web_search", arguments: { query: "OpenAI realtime audio pricing", freshness: "month" } },
+              { type: "toolCall", name: "web_fetch", arguments: { urls: "https://openai.com/api/pricing" } },
+              { type: "toolCall", name: "codemode", arguments: { code: "return 45 * 30 * 0.06;" } },
+            ],
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const cleanRes = auditProductGenesis({ sessionPath: cleanSess, wsDir: wsClean });
+    assert.equal(cleanRes.ok, true);
+    assert.equal(cleanRes.recentWebSearches, 1);
+    assert.equal(cleanRes.primaryWebFetches, 1);
+    assert.equal(cleanRes.executableCodeProbes, 1);
+    assert.deepEqual(cleanRes.unrequestedMarkdownFiles, []);
+
+    writeFileSync(join(wsClean, "PRD.md"), "# Unrequested Spec Graveyard\n", "utf8");
+    const bloatedRes = auditProductGenesis({ sessionPath: cleanSess, wsDir: wsClean });
+    assert.equal(bloatedRes.ok, false);
+    assert.deepEqual(bloatedRes.unrequestedMarkdownFiles, ["PRD.md"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

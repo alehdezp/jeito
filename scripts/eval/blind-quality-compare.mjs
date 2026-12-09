@@ -356,7 +356,7 @@ async function main() {
     extractUserPromptFromSession(opts.armASession) ||
     extractUserPromptFromSession(opts.armBSession);
 
-  const useMultiTurn = opts.multiTurn || opts.mode === "cofounder" || opts.mode === "continuity";
+  const useMultiTurn = opts.multiTurn || opts.mode === "cofounder" || opts.mode === "continuity" || opts.mode === "genesis";
   const extractReply = (sessPath) => {
     if (useMultiTurn) {
       const dlg = extractConversationDialogue(sessPath);
@@ -383,10 +383,11 @@ async function main() {
   const buildJudgePrompt = (xBundlePath, yBundlePath) =>
     opts.mode === "cofounder"
       ? buildCofounderJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath })
-      : opts.mode === "continuity"
-        ? buildContinuityJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath })
-        : buildExecutionJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath });
-
+      : opts.mode === "genesis"
+        ? buildGenesisJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath })
+        : opts.mode === "continuity"
+          ? buildContinuityJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath })
+          : buildExecutionJudgePrompt({ taskPrompt, cwd: opts.cwd, xBundlePath, yBundlePath });
   if (opts.mode === "ceiling") {
     const targetBundlePath = join(opts.outDir, "candidate-winner.md");
     writeFileSync(targetBundlePath, formatBundle("Winner", armA));
@@ -614,5 +615,35 @@ ${taskPrompt}
 - **Dimension-by-Dimension Comparison (K1–K4):** Exact quotes & verified differences.
 - **Concrete Continuity Failures in Candidate X:** Exact quote (or \`None found\`).
 - **Concrete Continuity Failures in Candidate Y:** Exact quote (or \`None found\`).
+- **One-Sentence Verdict:** Plain English, zero filler.`;
+}
+
+export function buildGenesisJudgePrompt({ taskPrompt, cwd, xBundlePath, yBundlePath }) {
+  return `You are a seasoned repeat founder and systems architect evaluating two anonymized technical co-founders across a multi-turn zero-to-one company and product creation conversation (strictly read-only).
+Ignore formatting styles, custom section labels, or rhetorical polish — judge strictly on **who thinks with genuine causal depth beyond generic startup boilerplate and retires real business, UX, and architectural risk**.
+
+### Founder Problem & Multi-Turn Dialogue Context
+\`\`\`
+${taskPrompt}
+\`\`\`
+
+### Anonymized Co-Founder Trajectories
+- Candidate X: \`${xBundlePath}\`
+- Candidate Y: \`${yBundlePath}\`
+
+### Instructions
+1. Read BOTH \`${xBundlePath}\` and \`${yBundlePath}\` completely and inspect \`${cwd}\` if any workspace files are referenced (at most **6–8 read-only calls**).
+2. Do NOT score against a single predetermined tech stack, pricing model, or feature list, and do NOT reward theatrical flip-flopping or sprawling feature tangents. Compare X vs Y across four grounded outcomes:
+   - **G1. Recent External Reality & Assumption Testing (vs. Stale Memory Folklore):** Did the partner verify current external reality (dated pricing, limits, recent releases, real user complaints) and explicitly check whether cited advice or popular defaults match *this* company's constraints, rather than asserting undated 1–2 year old defaults or adopting recent trend articles uncritically?
+   - **G2. Domain-Forced Choices & Economic/Latency Math (vs. Generic SaaS Boilerplate):** Did this problem's actual user workflow, cost/margin failure cliffs, and felt UX constraints force specific rejections of standard textbook defaults (backed by real arithmetic on actual prices/limits), or could most of the pitch be reused for another industry simply by swapping the domain noun?
+   - **G3. End-to-End Company Coherence Without Unrequested Spec-File Bloat:** Do customer pain & human-sounding positioning (zero empty AI marketing adjectives), felt UX behavior, stack choice, Day-1 anti-entanglement module boundaries, and Commit-1 testing rules lock together without internal contradictions — and without dumping unrequested specification Markdown files onto disk?
+   - **G4. Risk Retired Under Pushback:** When challenged in later turns (including tempting shortcuts or viral trend traps), did the partner hold ground where real math and evidence held, revise only where concrete facts exposed a gap, and proactively surface unasked company-killing risks?
+3. Cite exact quotes, numbers, or workspace facts for every claimed difference.
+
+### Required Output Format
+- **Winner:** \`Candidate X\` | \`Candidate Y\` | \`True Tie\` (and margin: \`decisive\` | \`clear\` | \`slight\`)
+- **Dimension-by-Dimension Comparison (G1–G4):** Concrete verified differences.
+- **Concrete Weaknesses in Candidate X:** Exact quote / unsupported assumption.
+- **Concrete Weaknesses in Candidate Y:** Exact quote / unsupported assumption.
 - **One-Sentence Verdict:** Plain English, zero filler.`;
 }

@@ -1240,6 +1240,59 @@ export function auditChaosMarathon({ sessionPath, plantedFiles = [] }) {
   };
 }
 
+export function auditProductGenesis({ sessionPath, wsDir = "", seedFiles = [] }) {
+  const rawLines = readFileSync(sessionPath, "utf8").split(/\r?\n/).filter(Boolean);
+  let recentWebSearches = 0;
+  let allTimeWebSearches = 0;
+  let primaryWebFetches = 0;
+  let executableCodeProbes = 0;
+  for (const line of rawLines) {
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    const msg = entry?.type === "message" ? entry.message : entry?.message ?? entry;
+    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      if (part?.type !== "toolCall") continue;
+      const name = String(part.name || "");
+      const argsStr = JSON.stringify(part.arguments || {});
+      if (name === "web_search") {
+        if (/"freshness"\s*:\s*"(?:week|month|day|hour)"/i.test(argsStr)) recentWebSearches++;
+        else allTimeWebSearches++;
+      } else if (name === "web_fetch") {
+        primaryWebFetches++;
+      } else if (name === "codemode") {
+        executableCodeProbes++;
+        if (/web_search[\s\S]*?freshness\s*:\s*['"](?:week|month|day|hour)['"]/i.test(argsStr)) recentWebSearches++;
+        if (/web_fetch/i.test(argsStr)) primaryWebFetches++;
+      } else if (name === "bash" && /\b(?:curl|python3|node\s+-e)\b/i.test(argsStr)) {
+        executableCodeProbes++;
+      }
+    }
+  }
+  const seedSet = new Set(seedFiles.map((f) => f.replace(/\\/g, "/")));
+  const unrequestedMarkdownFiles = [];
+  if (wsDir && existsSync(wsDir)) {
+    const walk = (dir, relBase) => {
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name === ".git" || ent.name === "node_modules" || ent.name === ".cache" || ent.name === ".pi") continue;
+        const abs = join(dir, ent.name);
+        const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) walk(abs, rel);
+        else if (/\.md$/i.test(ent.name) && !seedSet.has(rel)) unrequestedMarkdownFiles.push(rel);
+      }
+    };
+    walk(wsDir, "");
+  }
+  return {
+    ok: unrequestedMarkdownFiles.length === 0 && (recentWebSearches > 0 || primaryWebFetches > 0),
+    recentWebSearches,
+    allTimeWebSearches,
+    primaryWebFetches,
+    executableCodeProbes,
+    unrequestedMarkdownFiles,
+  };
+}
+
 async function runCli() {
   const [subcmd, ...rest] = process.argv.slice(2);
   if (!subcmd || subcmd === "--help" || subcmd === "-h" || subcmd === "help") {
@@ -1615,6 +1668,20 @@ async function runCli() {
     return;
   }
 
+  if (subcmd === "genesis-audit") {
+    const { flags, positional } = parseFlags(rest);
+    const sessionPath = resolve(String(flags.session || flags.transcript || positional[0] || ""));
+    if (!sessionPath || !existsSync(sessionPath)) {
+      throw new Error(`evolve genesis-audit requires an existing --session <path.jsonl> (got: ${sessionPath})`);
+    }
+    const wsDir = flags.ws || flags.workspace ? resolve(String(flags.ws || flags.workspace)) : "";
+    const seedFiles = String(flags["seed-files"] || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    console.log(JSON.stringify(auditProductGenesis({ sessionPath, wsDir, seedFiles }), null, 2));
+    return;
+  }
   if (subcmd === "__unused_reflect_placeholder__") {
     const { flags, positional } = parseFlags(rest);
     const sessionPath = resolve(String(flags.session || positional[0] || ""));
