@@ -1,26 +1,27 @@
 ---
 name: architecture-deepen
-description: Deepen shallow or entangled modules via churn/coupling scoping, Ousterhout deep-module and deletion tests, 2-way dialectical CoW contrast (Surface-Locked Plumbing Collapser vs. Contention & Invariant Realist), mechanical boundary verification, and a Counterfactual TRIM check.
-updated: "2026-11-30 21Z"
+description: "Reshape outgrown data structures, entanglements, and shallow wrappers into deep, cohesive systems — asking who owns state, whether the representation is wrong from the start, what scales O(N) across concurrent processes/agents, and whether an optimization's complexity tax is worth paying."
+updated: "2026-12-09"
 ---
 
-# Architecture Deepen
+# Architecture Deepen & Whole-System Shape
 
-Use when a subsystem has accumulated shallow wrappers, scattered callers, boolean-flag drift, or repeated bug fixes across coupled files. Goal: replace leaky indirection with fewer, deeper modules whose callers barely have to think — without bulldozing user-visible capabilities or safety guards.
+Use when designing or evolving a multi-module system, when checkpoint/feature #2 or #3 strains an earlier representation, or when a subsystem has accumulated boolean flags, stringly-typed bags, shallow wrappers, or scattered callers. Goal: **solve the problem in the right system shape — never bolt patch #N onto an abstraction that was wrong from the start, and never launch an unasked 15-file rewrite without scoping first.**
 
-## 1. Hot-spot scoping (1 `codemode` pass — never guess)
+## 1. Data Ownership, Closed Representations & Whole-System `O(N)` Physics (1 Pass — Never Guess)
 
-Before proposing any refactor, map the real friction in one `codemode` pass:
-- **Churn:** inspect recent commit frequency per file (`git log --since="90 days ago" --name-only --pretty=format:`) to find files edited together repeatedly.
-- **Coupling & blast radius:** run `refs("path:Sym")`, `read("path::Sym")`, and `diff({ view: "seams" })` to map every external caller, shared type, re-export seam, and implicit coupling.
-- **Lock the preserved surface first:** write down the exact caller-visible contracts, UI controls, CSS tokens, and operational guards (`timer.unref()`, rate limits, locks, `If-Match`) that MUST survive untouched.
+Before writing a patch or refactor, inspect the real owners (`refs("path:Sym")`, `read("path::Sym")`, `git log -n 10 -- <file>`, `diff({ view: "seams" })`) and answer three questions:
+- **1. Is the data structure wrong from the start?** (*"All slop starts as bad data structures."*) If adding this requirement forces a 2nd/3rd optional boolean flag (`isMuted && !isArchived && isSnoozed`), an open `string`/`number` switch with uncaught branches, or parallel sidecar maps, replace the bag with a **closed discriminated union / state machine** where illegal states cannot exist and use flat early-return guard clauses instead of deep nested conditionals.
+- **2. What scales `O(N)` implicitly across the whole running system?** Check beyond single-function syntax: if `N` concurrent requests, workers, or subagents run in the **same folder or host**, do child processes, language servers, file watchers, timers, locks, or peak RAM multiply `O(N)` instead of sharing one bounded owner? Check **One-Way Doors** (persisted schemas, wire formats, public APIs) and read-back validation on pre-existing dirty state.
+- **3. Scope-Honest Reshape Gate (Diagnosis != Unasked Drive-By Rewrite):**
+  - If reshaping the representation stays inside your authorized slice and preserves public contracts, reshape cleanly and delete superseded branches in the same pass.
+  - If a clean reshape alters shared contracts, stored formats, or untouched sibling subsystems, **stop before mutating outside scope** and give a **3–5 line Shape Diagnosis**: *(a) who currently owns the state and why bolting a local patch onto it rots or multiplies resources, (b) exact files/contracts a clean reshape touches, and (c) the trade-off*, letting the human approve the reshape vs. bounded local fix.
 
-## 2. Ousterhout deep-module & capability-monotonic deletion test
+## 2. Ousterhout Deep Modules, Deletion & Complexity-Cost Refusal
 
-Evaluate every file and abstraction inside the hot spot against two rules:
-- **Deep module test:** a small, self-evident public surface hiding real complexity (state, retries, parsing, invariants) beats a chain of thin layers that mirror each other's parameters. Pull leaked coordination behind one real owner.
-- **Capability-monotonic deletion test:** separate **protected surface** (UI controls, CSS tokens, public contracts, operational/security guards) from **accidental internal plumbing** (pass-through wrappers, compatibility adapters, boolean flag bags, duplicate helpers). Delete only accidental plumbing — never bulldoze working UI or safety guards to shrink LOC.
-
+- **Deep modules over tiny-wrapper fragmentation:** A small, self-evident interface hiding real domain complexity beats 10 seven-line pass-through helpers forwarding identical arguments. Never shatter a cohesive function into shallow single-caller wrappers just to lower per-function line or branch counts.
+- **Capability-monotonic deletion:** Separate **protected surface** (UI controls, CSS tokens, public contracts, locks, rate limits, `timer.unref()`, `If-Match`) from **accidental internal plumbing** (pass-through wrappers, boolean flag bags, duplicate walkers). Delete accidental plumbing; never drop user-visible capabilities or safety guards.
+- **Complexity-Cost Refusal:** If a micro-optimization or speculative edge-case workaround makes the system meaningfully harder to understand or entangles clean module seams for negligible real-world gain, **refuse or surface the complexity tax** instead of shipping bloated code.
 ## 3. 2-way dialectical CoW contrast (`subagent` / `tx.fork`)
 
 On consequential module boundaries, do not settle for your first clean-looking design. Run a **2-way dialectical contrast** (parallel read-only subagents via `subagent` in Herdr Pi or `mcp__t3-code__delegate_task` in T3 Code — never async Herdr wakeups inside T3 — or `tx.fork` CoW shootout):

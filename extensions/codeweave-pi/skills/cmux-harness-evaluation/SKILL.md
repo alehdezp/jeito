@@ -1,29 +1,20 @@
 ---
 name: cmux-harness-evaluation
-description: Evaluate jeito-codeweave-pi or another AI/tool harness through fresh cmux/Pi sessions. Use for live tool-choice, output-interpretation, authority, lifecycle, and UX claims after source and focused-test evidence exists.
+description: "Evaluate jeito-codeweave-pi and harness organs through live retained Pi sessions and scripts/evolve.mjs multi-lens audits (replacing legacy Graphify/DRA scorecards)."
 disable-model-invocation: true
-updated: "2026-11-28"
+updated: "2026-12-09"
 ---
 
-# V5 Harness Evaluation (Frontier Multi-Checkpoint & Live Session Checks)
+# Live Session & Multi-Lens Harness Evaluation
 
-Use this skill for behavioral evidence, not scorecards. Automated suites and unit tests support a claim; a fresh visible agent session closes claims about tool choice, output interpretation, or UX.
+Use this skill for behavioral evidence, not vanity token/turn scorecards. Unit tests prove local contracts; a fresh retained Pi session + `node scripts/evolve.mjs` (`inspect`, `audit-organs`, `diff-runs`, `compare`, `genesis-audit`, `chaos-audit`, `reflect`) closes claims about tool choice, output truthfulness, whole-system shape, and UX.
 
 ## Baseline
 
-- Use a normal session-enabled Pi launch matching the real production model and thinking profile (do not force `low thinking`).
-- **Mandatory session retention:** Never use `--no-session`. Retain every JSONL session transcript for deterministic byte-level post-run autopsy.
-- Never inspect, configure, or request API keys.
-- If that route cannot answer a tiny prompt, capture the runtime blocker and stop. Do not substitute a provider/model.
-
-## V5 Frontier multi-checkpoint & provenance-locked workflow
-
-1. **Provenance-locked multi-checkpoint setup:** Pin repository commit SHA, workspace root, model/provider, thinking profile, and loaded extension build identity across multi-checkpoint evolutions (CP1 → CP2 → CP3).
-2. **Two-Stage Anti-Sycophancy Self-Autopsy:**
-   - *Stage 1 (blind extraction):* Audit the retained session JSONL for exact turn sinks, tool abandonments, clipped edits, false-positive callers, and wasted compiler runs.
-   - *Stage 2 (byte verification):* Verify every hypothesized harness flaw against live source bytes before designing a fix.
-3. **`CapabilityLedger` & DRA Necessity:** Record measured wins, false positives, and abandonment rates per capability. Apply DRA Necessity (keep or add only capabilities that measurably reduce real defects/turns; delete noisy ceremonies like `exploration_paralysis` or silent query rerouting).
-## Evaluate one realistic task
+- Use a normal session-enabled Pi launch with the current session model and thinking profile (do not force `low thinking` shortcuts that distort real reasoning behavior).
+- **Mandatory session retention:** Never use `--no-session`. Retain every JSONL session transcript for full turn-by-turn (`Turn 1 -> Turn N`) inspection via `node scripts/evolve.mjs inspect <session.jsonl>`.
+- Never inspect, print, or expose API keys or `.env*` secrets.
+- Compare against **both** bare `Stock Pi` and the current `Champion jeito` commit under `--both-orders` blind judging (`scripts/eval/blind-quality-compare.mjs` across `execution`, `cofounder`, `genesis`, `continuity`, and `ceiling` modes) — never promote on unverified metric counters or single-order runs.
 
 1. State the user task, clue, and uncertainty that could change the answer.
 2. Start one fresh cmux/Pi session and record workspace/surface, repository root, prompt, model/thinking, extension revision, and expected evidence tier.
@@ -71,8 +62,7 @@ Classify the first real blocker before proposing a fix:
 - schema or parameter wording;
 - renderer/native-output loss;
 - stale mounted extension;
-- Core, Graphify, QMD, or bundled pi-nav integration/health;
-- source authority or edit engine;
+- Core, QMD, or bundled `pi-nav` native integration/health (legacy Graphify is retired);
 - lifecycle/process/performance;
 - backend/provider limitation;
 - cmux/runtime capture limitation.

@@ -1,46 +1,31 @@
 ---
 name: subagent-mastery
-description: "Coordinate host-agnostic persistent teammates (challenger, zone-<area>, research-lead), maintain versioned TeammateCapsule state in LEDGER.md, apply child-context role slimming, and recover continuity honestly across Herdr and T3 Code."
+description: "Orchestrate high-altitude cross-family councils (complexity-gated, never default), delta-resumed zone specialists (team.assign + Rot Valve), cold Goldfish breakers, and shared-folder O(N) resource discipline across Herdr and T3 Code without losing Whole-Session intent."
 disable-model-invocation: false
+updated: "2026-12-09"
 ---
 
-# Host-Agnostic Persistent Teammates & Continuity
+# Subagent Mastery — Strict Cognitive Altitude, Delta-Resumed Specialists & Zero Intent Drift
 
-Stop spawning disposable cold-start strangers on every turn of a hard, multi-round undertaking. Treat delegation as a deliberate architectural choice between **inline work**, **1–2 persistent teammates**, and **cold zero-context judges**.
+Never delegate primary judgment, never run councils by default on routine tasks, and never treat a `<subagent_report>` as founder authority. Separate **four distinct cognitive altitudes**:
 
-## 1. Choose the Right Execution Shape
+## 1. Four Cognitive Altitudes & Shared-Folder `O(N)` Resource Physics
 
-| Shape | When to use it | When NOT to use it |
-|---|---|---|
-| **Inline** | The Resume Test passes (`prompt + git diff` is enough to resume cleanly), or the slice is a focused 1–3 file change provable in one bounded pass. | Multi-subsystem work with parallel write zones, heavy multi-turn design debate, or independent adversarial verification. |
-| **1–2 Persistent Teammates** | At the start of a multi-round, multi-checkpoint, or multi-subsystem undertaking where shared memory across turns compounds quality. | Trivial one-shot edits where handoff overhead outweighs the work. |
-| **Cold Zero-Context Spawn** | **Strictly** for blind Goldfish verification (`$egm-review` / cross-family adversarial audit that must not inherit your confirmation bias) or stateless embarrassingly parallel sweeps. | Ongoing feature design or iterative implementation where forgetting prior rejected premises causes regression loops. |
+| Altitude | Role & Tools | When to Use | Hard Boundaries |
+|---|---|---|---|
+| **1. Main Lead (You)** | Full suite | Owns **Whole-Session Mission**, spikes bold theses first, promotes helper *claims* to *decisions* only after byte checks. | Never collapse onto only the last message or domesticate bold ideas into mushy compromises. |
+| **2. Complexity-Gated Council** | `council.spar(..., { crossFamily: true })` (`Neon × Opus 5.5`) or `council-inventor` + `council-skeptic` | **Only** when user asks, on post-Goldfish surprises, or when **lock-in is high and no cheap physical oracle settles competing worldviews** (company/product genesis, pre-code UX/stack/data-model bets, regime-shift research, GTM). | Form `>=120`ch `myHypothesis` FIRST. **Strict high altitude:** council peers NEVER bulk-edit repo files or recursively spawn sub-workers (`spawning: false`). |
+| **3. Zone Specialists** | `team.assign({ zone, task })` / `subagent_resume` / `subagent_send` | Multi-iteration subsystem implementation (`zone-storage`, `zone-ui`) where deep 15-file mental models compound across turns. | Automatically receives `[External Workspace Delta Since Your Last Turn]` (dirty working-tree hashes) and auto-evicts via the **Rot Valve** after `>=2` failed verifications, `>=3` resumes, or `pivot: true`. |
+| **4. Cold Goldfish Breakers** | `subagent({ name: "goldfish-breaker", noIntent: true })` | Blind outcome/contract/UX breaking after implementation (`0` author confirmation bias). | Receives outcome contracts + live app/diff ONLY — never builder excuses. Feed real counterexamples back via `council.reaudit({ builtSummary, counterexample })`. |
 
-### Core Persistent Teammate Roles
-
-Establish only the roles the undertaking genuinely requires (typically 1–2):
-
-1. **`challenger`** — Sincere multi-turn logical sparring partner. Pushes back on weak premises, hidden races, second-order seams, and surface patches without seeking agreement. Never agrees out of politeness; challenges across checkpoints.
-2. **`zone-<area>`** — Cohesive subsystem owner (e.g., `zone-shell`, `zone-storage`, `zone-websift-release`). Owns one strict, disjoint file/directory boundary across iterations and checkpoints so context compounds instead of resetting.
-3. **`research-lead`** — Owns external specifications, versioned library docs, live web/X retrieval, and URL-provenance verification across turns.
-
-### The Logical Sparring Pair (Major Architecture, Stack & Research Calls)
-
-On open greenfield UX/product/architecture framing, tech-stack selection, hard multi-module plans, irreversible contracts, or 2-strike deadlocks where a single solo `<thinking>` stream risks rationalizing its first plausible `WHY`, open a **Flexible Multi-Turn Brainstorm Council** using `jeito`'s built-in persistent roles (`council-inventor` + `council-skeptic`, registered universally via the `jeito` role pack):
-
-1. **Wave 1 — Blind Incompatible-Constraint Divergence:** Spawn `subagent({ name: "inv", agent: "council-inventor", persistent: true, fork: false, task })` and `subagent({ name: "skep", agent: "council-skeptic", persistent: true, fork: false, task })` in parallel with raw user intent and hard constraints (**zero parent sales pitch**).
-2. **Wave 2+ — Uncounted Collision & Slogan-Smell Squeeze (Never Settle on Wave 1!):** Cross-examine their replies via parallel `subagent_send` (forbidding middle-splitting compromise). Whenever a `WHY` sounds crisp yet lacks a concrete `HOW`, trace one ugly concrete case (`state + concurrent/offline event / user pivot / failure -> outcome`) and poke back in cheap `<=250`-word turns — **never counting rounds** and **never delegating primary judgment** — until every surviving option names its exact **`HOW` (`trigger + input + output + failure boundary`)**, discarded rivals (`✕`) are explicit, and genuinely open founder trade-offs (`⑂`) remain transparent.
+- **Shared-Folder `O(N)` Resource Discipline:** Spawning multiple heavy writer/compiler/LSP agents simultaneously inside the **same directory** multiplies language servers, file watchers, CPU, and peak RAM `O(N)`. Use read-only tools for scouts/councils, isolate parallel writers in distinct Git worktrees (`worktree: { branch }`), and prefer resuming 1–2 zone specialists (`team.assign`) over spraying 6 cold processes into one checkout.
 
 ## 2. Host Adapters (Match the Loaded Runtime)
 
-Inspect the active session's registered tools before calling any delegation API. Never assume tool names from another host or spawn raw nested `pi` CLI processes to fake missing delegation tools.
+Inspect registered tools before calling any delegation API; never spawn raw nested `pi` CLI processes to fake missing orchestration tools.
 
 ### Herdr (`pi-herdr-agents`)
-
-- **Spawn a persistent teammate:** Call `subagent` with `persistent: true` (and `isolation: "worktree"` for code writers so each writer owns a clean branch/worktree from committed `HEAD`).
-- **Continue across turns:** Send follow-ups, peer findings, and concrete byte pushback to the live teammate via `subagent_send`.
-- **Reopen after pane exit:** Use `subagent_resume({ sessionPath, message })` to continue a persisted session file in a new pane. `subagent_resume` does **not** reattach a deleted worktree — state the current worktree path, branch, and `TeammateCapsule` explicitly in `message`.
-
+- **Persistent or zone-resumed specialist:** Use `team.assign({ zone, task })` in `codemode` (auto-computing `[External Workspace Delta]` and Rot-Valve eviction) or `subagent` (`persistent: true`, `worktree: { branch }` for parallel writers) -> `subagent_send` / `subagent_resume`. Stop finished persistent specialists cleanly via `subagent_stop` so idle timers do not fire after completion.
 ### T3 Code (`mcp__t3-code__delegate_task`)
 
 - **Discover once:** Call `orchestrator_capabilities` once per session to confirm available runtimes, models, and isolation modes.

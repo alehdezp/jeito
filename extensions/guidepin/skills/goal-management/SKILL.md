@@ -1,35 +1,25 @@
 ---
 name: goal-management
-description: Develop and preserve shared intent across investigation and continuation; use for material reframing, outcome-based decomposition, continuity recovery, or goal scaffolding.
+description: "Develop and preserve shared intent across multi-turn investigation, compression, and multi-agent work using live intent.tree / intent.bet state in session and persistent .pi/goals/<slug>/ anchors only when multi-session continuity genuinely needs disk files."
 disable-model-invocation: false
-updated: "2026-09-23 14Z"
+updated: "2026-12-09"
 ---
 
-# Goal management
+# Goal & Living-Intent Management
 
-The goal system preserves and improves shared understanding so work can continue without the user repeatedly reconstructing what matters. Alignment is required; file maintenance supports it. Filled templates and frequent updates do not prove understanding. Current user instructions govern over stale documents. The [system contract](../../../../config/APPEND_SYSTEM.md#1-frame-the-task-before-acting) owns baseline behavior; this skill owns deeper procedure and scaffolding, not permission to expand the work.
+Preserve shared understanding across turns, compressions, and subagent delegations so the human never has to repeat settled taste, boundaries, or rejected dead-ends — **without creating unrequested `PRD.md` / `SPEC.md` graveyards that rot within hours.** Current human turns always govern over older notes.
 
-## Develop and test understanding
+## 1. Live In-Session Intent First (`intent.tree` & `intent.bet`), Disk `.pi/goals/` Only for Multi-Session Continuity
 
-Connect the requested work to the outcome or question it serves. Help develop the understanding with the user: contribute your own assessment of the problem, proposed method, and boundaries rather than merely confirming theirs. Distinguish agreed direction, established facts, your interpretation, recommendations, and consequential unknowns. Investigate what could change the judgment, including weaknesses in your own preferred approach. Independent agreement is a valid result; do not manufacture objections or wait for the user to diagnose a mistaken framing.
+- **Default (zero disk-file clutter):** Track evolving session soul, hard boundaries, hash-bound pre-plan spikes (`intent.subgoal({ id, outcome, spike, spikeFiles })`, auto-flagging `:STALE` when spiked files change), falsifiable Decision-Diff bets (`intent.bet({ bet, defaultRejected, killSignal })`), and live disagreements (`intent.disagree(...)`) directly via `intent.tree` in `codemode`. Standalone `subagent` helpers and `[Co-Founder Ownership & Claim Firewall]` wakeups inherit this automatically alongside the `Verbatim Human-Intent Spine`.
+- **Expected-Pain Calibration:** Match planning depth to **reversibility and blast radius** (observed git churn, caller count, schema/wire/storage one-way doors, and `O(N)` multi-process impact — never invented probability guesses). Spend deep rigor on data representations and one-way doors; execute reversible leaf changes directly.
+- **Intent-Driven Compression Survival:** Never compress mid-inquiry if thinking sharpness drops. Fold only at completed phase transitions or to excise spent noisy tool logs, preserving **evolved human intent, negative taste constraints, discarded rivals (`✕` + *why not*), near-miss drift traps, and live forks (`⑂` + flip-witnesses)** in plain English *above* file/SHA lists.
 
-When a reframe affects the work, explain the mistaken assumption, evidence or corrected reasoning, and what should change. An apology or agreement alone is not a reframe. Correct your interpretation proactively; propose consequential changes to the selected outcome or commitment before acting on them. Preserve a consequential unresolved disagreement when continuation would otherwise mistake it for agreement. Do not narrate this reasoning as a routine checklist.
+## 2. Persistent Multi-Session `.pi/goals/<slug>/` Boundaries (When Spanning Sessions)
 
-The procedure applies to research, documentation, planning, exploration, and implementation. In exploration, the useful question and provisional direction may be sufficient to begin; do not force a predetermined artifact or answer. For example, “Make installation dependable” may reveal hidden host assumptions rather than merely a broken script; an investigation may instead resolve that a proposed claim is unsupported. Both change the understanding. A local typo normally calls for a correction, not a goal edit.
-
-## Start or continue
-
-Identify the goal relevant to the conversation; never select by recency or status. For an existing goal, read `goal.md` and `work.md`, then the relevant branch brief and linked decisions as needed. Reuse current context rather than rereading unchanged files each turn. Resolve ambiguity when choosing the wrong goal would change the work.
-
-A short request still needs an understood intent, but not necessarily a folder. For persistent work, use the scaffolder below. Several goals may coexist in a session; identify the relevant goal and branch when switching or delegating.
-
-## Maintain intent and meaningful boundaries
-
-- `goal.md` owns parent intent, the current undertaking and its authority, success, and understanding needed to interpret them—not a rolling project briefing.
-- `work.md` owns distinct unresolved outcomes or questions contributing to that intent, including consequential competing explanations, branch-specific rabbit holes, and material pending possibilities.
-- A branch brief owns substantial context needed to continue that branch independently; parent boundaries still apply.
-- `decisions.md` owns selected consequential choices, their authority or basis, and non-obvious reasons. Evidence supports reasoning; it does not by itself establish permission.
-
+- `goal.md` owns parent outcome, working hypothesis + falsifier, blast-radius seams, broken premises / near-miss traps, and rejected approaches — never a rolling activity changelog.
+- `work.md` owns distinct unresolved outcomes, competing explanations, and open branches.
+- `decisions.md` owns settled consequential choices, their basis, and concreto reconsider-if conditions.
 Create subgoals within scope without waiting for the user to decompose the work. “Research installation tools” is an activity; “Determine whether failures come from packaging or hidden host assumptions” is a subgoal because its answer changes the route. Small actions need no invented subgoal. A branch discovery may reshape the parent understanding; the hierarchy must not block learning.
 
 When a plausible alternative could misdirect continuation, preserve the relevant distinction with its owner: a near miss that appears successful but fails the intent; a useful outcome excluded from this undertaking; or a promising proposal not yet selected. A no-go limits the commitment, not necessarily the value of the idea. Record the reason and basis only when they help prevent a foreseeable misreading. Do not turn every possible improvement into open work.
