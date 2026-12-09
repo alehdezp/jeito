@@ -700,7 +700,8 @@ export interface PerturbFinding {
 
 export interface VerifyPerturbResult {
   ok: boolean;
-  status: "clean" | "findings" | "no_targets";
+  status: "clean" | "partial" | "findings" | "no_targets";
+  unverifiedSweeps?: PerturbSweepName[];
   durationMs: number;
   filesChecked: string[];
   findings: PerturbFinding[];
@@ -2275,11 +2276,22 @@ export async function runVerifyPerturb(
     const ok = allFindings.length === 0;
     const reopenRequested = sweepsSet.has("reopen");
     const decimalRequested = sweepsSet.has("decimal");
+    const mutantsRequested = sweepsSet.has("mutants");
+    const explicitSweepsRequested = Array.isArray(opts.sweeps) || Array.isArray(opts.packs);
+    const unverifiedSweeps: PerturbSweepName[] = [];
+    if (explicitSweepsRequested) {
+      if (reopenRequested && reopenRes.checked === 0) unverifiedSweeps.push("reopen");
+      if (decimalRequested && decimalRes.checked === 0) unverifiedSweeps.push("decimal");
+      if (mutantsRequested && (!mutantsOut.ran || mutantsOut.total === 0)) unverifiedSweeps.push("mutants");
+    }
     const anyTargetChecked =
       reopenRes.checked > 0
       || decimalRes.checked > 0
       || (mutantsOut.ran && mutantsOut.total > 0);
-    const summaryStatusLabel = !ok ? "FINDINGS" : (anyTargetChecked ? "CLEAN" : "NO_TARGETS");
+    const isPartial = ok && anyTargetChecked && unverifiedSweeps.length > 0;
+    const summaryStatusLabel = !ok
+      ? "FINDINGS"
+      : (!anyTargetChecked ? "NO_TARGETS" : (isPartial ? `PARTIAL (unchecked: ${unverifiedSweeps.join(", ")})` : "CLEAN"));
     const summaryParts = [
       reopenRequested && reopenRes.checked === 0
         ? `reopen: 0 targets matched (skipped)`
@@ -2294,7 +2306,8 @@ export async function runVerifyPerturb(
 
     return {
       ok,
-      status: !ok ? "findings" : (anyTargetChecked ? "clean" : "no_targets"),
+      status: !ok ? "findings" : (!anyTargetChecked ? "no_targets" : (isPartial ? "partial" : "clean")),
+      ...(unverifiedSweeps.length > 0 ? { unverifiedSweeps } : {}),
       durationMs,
       filesChecked: loadedFiles.map((f) => f.relPath),
       findings: allFindings,

@@ -517,6 +517,14 @@ test("5. <12 KB verbatim ShapeDigest, options-object verify.perturb + 0/0 honest
   assert.doesNotMatch(zeroPerturb.summary, /\bCLEAN\b/, "0/0 sweep must NEVER say CLEAN");
   assert.match(zeroPerturb.summary, /decimal:0\/0 \(no matching signature\)/);
 
+  // 5c-bis. Partial sweep honesty: when decimal checks >=1 target while explicitly requested reopen checks 0, status is "partial" (never "CLEAN"!)
+  const partialPerturb = await runVerifyPerturb({ files: ["clean-pricing.ts"], sweeps: ["decimal", "reopen"] }, { cwd: work });
+  assert.equal(partialPerturb.ok, true);
+  assert.equal(partialPerturb.status, "partial");
+  assert.deepEqual(partialPerturb.unverifiedSweeps, ["reopen"]);
+  assert.doesNotMatch(partialPerturb.summary, /\bCLEAN\b/, "partial sweep with 0-target reopen must NEVER say CLEAN");
+  assert.match(partialPerturb.summary, /PARTIAL \(unchecked: reopen\)/);
+
   // 5d. probe.test PASS banner & graduateHint surface BOTH new-spec AND { append: true }
   writeFileSync(join(work, "adder.mjs"), "export const add = (a, b) => a + b;\n", "utf8");
   const probeRes = await runProbeTest({
