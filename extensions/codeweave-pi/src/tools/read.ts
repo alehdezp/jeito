@@ -28,7 +28,7 @@ import { snapshots } from "../core/snapshot-store.ts";
 import { detectPrimaryDataCollection, parseDataSelector, parseJsonOrJsonl, projectDataSlice } from "../core/gcformat.ts";
 import { primeSubfolderConventions } from "../core/subfolder-conventions.ts";
 import { extractBlockSymbolInfo, resolveStructuralBlocks } from "../core/structural-block-resolver.ts";
-import { computeTag } from "../core/snapshot-store.ts";
+import { computeDigest, computeTag } from "../core/snapshot-store.ts";
 import { displayPath } from "../core/path-resolve.ts";
 import { looksLikeFrameUri, resolveFrameRead } from "../core/frame-read.ts";
 import { expandGlobFiles, hasGlobPattern } from "../core/walk.ts";
@@ -1013,6 +1013,7 @@ export function registerReadTool(
       const seenLedger = getSessionSeenLedger(seenSessionId);
       if (branchEntries) seenLedger.syncBranchCompressMarker(branchEntries);
       const activeTurn = seenLedger.advanceTurn(branchEntries);
+      seenLedger.seedProjectContextConventions(effectiveCwd, detectProjectRoot(effectiveCwd).root);
 
       // Expand glob patterns (e.g. `src/tools/*.ts:skeleton`, `src/**/*.ts:1..20`) preserving selectors.
       const rawItemsForGlob = request.path !== undefined ? [request.path] : (request.paths ?? []);
@@ -1560,6 +1561,7 @@ export function registerReadTool(
             dedupe: request.dedupe,
             maxTurnsAgo: 8,
             currentTurn: activeTurn,
+            branchEntries,
           });
           if (recentDup.elide) {
             const disp = result.displayPath ?? result.canonicalPath;
@@ -1625,6 +1627,7 @@ export function registerReadTool(
             dedupe: request.dedupe,
             maxTurnsAgo: 8,
             currentTurn: activeTurn,
+            branchEntries,
           });
           if (recentOutline.elide) {
             const disp = result.displayPath ?? result.canonicalPath;
@@ -2311,7 +2314,94 @@ export function registerReadTool(
         }),
       );
       const diskResult = resolvedDiskPaths.length > 0
-        ? await renderReadBatch({ cwd: effectiveCwd, paths: resolvedDiskPaths.map(r => r.input), signal, frontmatterExposureState, frontmatterMaxBytes: MARKDOWN_FRONTMATTER_BUDGET, inCodemode, redactSecrets: request.redactSecrets })
+        ? await (async () => {
+            if (inCodemode || request.fresh === true || request.dedupe === "none") {
+              return renderReadBatch({ cwd: effectiveCwd, paths: resolvedDiskPaths.map(r => r.input), signal, frontmatterExposureState, frontmatterMaxBytes: MARKDOWN_FRONTMATTER_BUDGET, inCodemode, redactSecrets: request.redactSecrets });
+            }
+            const elidedByDiskIdx = new Map<number, any>();
+            const freshTargets: Array<{ diskIdx: number; input: string }> = [];
+            for (let di = 0; di < resolvedDiskPaths.length; di++) {
+              const item = resolvedDiskPaths[di]!;
+              const parsedSel = splitPathSelector(item.input);
+              if (!parsedSel.explicitSelector && !parsedSel.selector && !parsedSel.raw && parsedSel.filePath) {
+                try {
+                  const absCandidate = resolve(effectiveCwd, parsedSel.filePath);
+                  if (existsSync(absCandidate)) {
+                    const st = statSync(absCandidate);
+                    if (st.isFile() && st.size > 0 && st.size <= 256_000) {
+                      const canon = realpathSync(absCandidate);
+                      const rawTxt = readFileSync(canon, "utf8");
+                      const lineArr = rawTxt.split(/\r?\n/);
+                      if (lineArr.length >= 20) {
+                        const dig = computeDigest(rawTxt);
+                        const dup = seenLedger.checkRecentFullRead({
+                          canonicalPath: canon,
+                          digest: dig,
+                          fresh: request.fresh,
+                          dedupe: request.dedupe,
+                          maxTurnsAgo: 8,
+                          currentTurn: activeTurn,
+                          branchEntries,
+                        });
+                        if (dup.elide && dup.tag) {
+                          const disp = dup.displayPath || parsedSel.filePath;
+                          const seenNums = Array.from({ length: lineArr.length }, (_, k) => k + 1);
+                          snapshots.record(canon, rawTxt, seenNums);
+                          const dedupeText = `[${disp}#${dup.tag} — unchanged in active context since Turn ${dup.sinceTurn} (${lineArr.length}L)]\n(pass :start..end or fresh:true for raw lines)`;
+                          elidedByDiskIdx.set(di, {
+                            requestIndexes: [di],
+                            selectors: [item.input],
+                            retrySelector: item.input,
+                            status: "shown" as const,
+                            mergedRequestCount: 1,
+                            canonicalPath: canon,
+                            path: disp,
+                            tag: dup.tag,
+                            intervals: [{ start: 1, end: lineArr.length }],
+                            digest: dig,
+                            lineCount: lineArr.length,
+                            complete: true,
+                            summarized: true,
+                            dedupedSinceTurn: dup.sinceTurn,
+                            text: dedupeText,
+                          });
+                          continue;
+                        }
+                      }
+                    }
+                  }
+                } catch {}
+              }
+              freshTargets.push({ diskIdx: di, input: item.input });
+            }
+            if (elidedByDiskIdx.size === 0) {
+              return renderReadBatch({ cwd: effectiveCwd, paths: resolvedDiskPaths.map(r => r.input), signal, frontmatterExposureState, frontmatterMaxBytes: MARKDOWN_FRONTMATTER_BUDGET, inCodemode, redactSecrets: request.redactSecrets });
+            }
+            const renderedFresh = freshTargets.length > 0
+              ? await renderReadBatch({ cwd: effectiveCwd, paths: freshTargets.map(t => t.input), signal, frontmatterExposureState, frontmatterMaxBytes: MARKDOWN_FRONTMATTER_BUDGET, inCodemode, redactSecrets: request.redactSecrets })
+              : { text: "", files: [] as any[], counts: { requested: 0, groups: 0, shown: 0, errors: 0, omitted: 0 }, complete: true };
+            const remappedFreshFiles = renderedFresh.files.map((f: any) => ({
+              ...f,
+              requestIndexes: Array.isArray(f.requestIndexes)
+                ? f.requestIndexes.map((fi: number) => freshTargets[fi]?.diskIdx ?? fi)
+                : f.requestIndexes,
+            }));
+            const allFiles = [...elidedByDiskIdx.values(), ...remappedFreshFiles].sort(
+              (a, b) => (a.requestIndexes?.[0] ?? 0) - (b.requestIndexes?.[0] ?? 0),
+            );
+            return {
+              text: allFiles.map((f: any) => f.text).filter(Boolean).join("\n\n"),
+              files: allFiles,
+              counts: {
+                requested: resolvedDiskPaths.length,
+                groups: allFiles.length,
+                shown: renderedFresh.counts.shown + elidedByDiskIdx.size,
+                errors: renderedFresh.counts.errors,
+                omitted: renderedFresh.counts.omitted,
+              },
+              complete: renderedFresh.complete,
+            };
+          })()
         : { text: "", files: [] as Awaited<ReturnType<typeof renderReadBatch>>["files"], counts: { requested: 0, groups: 0, shown: 0, errors: 0, omitted: 0 }, complete: true };
       const batchHints: string[] = [];
       for (let i = 0; i < resolvedDiskPaths.length; i++) {

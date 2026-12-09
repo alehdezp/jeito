@@ -1653,7 +1653,7 @@ function detailForGroup(group: PreparedBatchGroup, status: BatchReadStatus, resu
     retrySelector: group.retrySelector,
     status,
     mergedRequestCount: group.requestIndexes.length,
-    canonicalPath: group.preflight?.canonicalPath,
+    canonicalPath: result?.canonicalPath ?? group.preflight?.canonicalPath,
     path: result?.displayPath ?? group.preflight?.displayPath,
     tag: (status === "shown" || (status === "shown_no_authority" && result?.raw)) ? result?.tag : undefined,
     intervals: status === "shown" ? result?.intervals : undefined,

@@ -432,7 +432,7 @@ export async function primeSubfolderConventions(params: {
           if (!st.isFile() || st.size === 0 || st.size > MAX_CONVENTION_FILE_BYTES) continue;
           const canonDoc = safeCanonical(candidate);
           if (canonDoc === canonTarget || isSecretWorkspacePath(canonDoc)) continue;
-          if (!sessionSeen.has(canonDoc) && !candidatePaths.includes(canonDoc)) {
+          if (!candidatePaths.includes(canonDoc)) {
             candidatePaths.push(canonDoc);
           }
           foundPrimaryInDir = true;
@@ -446,7 +446,7 @@ export async function primeSubfolderConventions(params: {
             const st = statSync(readmePath);
             if (st.isFile() && st.size > 0 && st.size <= MAX_LEAF_README_BYTES) {
               const canonDoc = safeCanonical(readmePath);
-              if (canonDoc !== canonTarget && !isSecretWorkspacePath(canonDoc) && !sessionSeen.has(canonDoc) && !candidatePaths.includes(canonDoc)) {
+              if (canonDoc !== canonTarget && !isSecretWorkspacePath(canonDoc) && !candidatePaths.includes(canonDoc)) {
                 candidatePaths.push(canonDoc);
               }
             }
@@ -482,12 +482,6 @@ export async function primeSubfolderConventions(params: {
 
   for (const canonDoc of candidatePaths.slice(0, MAX_DOCS_PER_TOUCH)) {
     try {
-      // Dedupe against this session's seen ledger (populated on every single/batch read + SnapshotStore authority)
-      // so a convention file (e.g. VOICE.md) already read in this session is NEVER re-emitted, while keeping sessions isolated!
-      if (getSessionSeenLedger(sessionId).has(canonDoc)) {
-        sessionSeen.add(canonDoc);
-        continue;
-      }
       const rawBuf = readFileSync(canonDoc);
       if (rawBuf.length === 0 || rawBuf.length > MAX_CONVENTION_FILE_BYTES || isBinaryBuffer(rawBuf)) {
         sessionSeen.add(canonDoc);
@@ -499,6 +493,12 @@ export async function primeSubfolderConventions(params: {
       const shownCount = Math.min(lines.length, lineCap);
       const seenLines = Array.from({ length: shownCount }, (_, idx) => idx + 1);
       const snap = snapshots.record(canonDoc, normalized, seenLines);
+      const seenLedger = getSessionSeenLedger(sessionId);
+      const digestKey = `${canonDoc}#${snap.digest}`;
+      if (seenLedger.hasDigest(canonDoc, snap.digest)) {
+        sessionSeen.add(digestKey);
+        continue;
+      }
 
       const relFromCwd = relative(canonCwd, canonDoc).replace(/\\/g, "/");
       const relFromRoot = relative(canonRoot, canonDoc).replace(/\\/g, "/");
@@ -510,7 +510,16 @@ export async function primeSubfolderConventions(params: {
       }
       const block = `[Subfolder Conventions · ${disp}#${snap.tag}]\n${bodyLines.join("\n")}`;
 
-      sessionSeen.add(canonDoc);
+      sessionSeen.add(digestKey);
+      seenLedger.record({
+        canonicalPath: canonDoc,
+        displayPath: disp,
+        digest: snap.digest,
+        tag: snap.tag,
+        intervals: [{ start: 1, end: Math.max(1, shownCount) }],
+        fullDelivered: false,
+        outlineDelivered: false,
+      });
       hits.push({
         displayPath: disp,
         canonicalPath: canonDoc,

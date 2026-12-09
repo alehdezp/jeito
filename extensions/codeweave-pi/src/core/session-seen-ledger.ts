@@ -6,6 +6,10 @@
 
 import type { Interval } from "./read-renderer.ts";
 import { mergeSourceIntervals } from "./source-selector.ts";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { computeDigest, computeTag } from "./snapshot-store.ts";
 
 export interface SeenLedgerEntry {
   canonicalPath: string;
@@ -15,9 +19,13 @@ export interface SeenLedgerEntry {
   intervals: Interval[];
   fullDelivered: boolean;
   lastFullTurn?: number;
+  lastFullByteClock?: number;
+  lastFullEntryId?: string;
   lastFullLineCount?: number;
   outlineDelivered?: boolean;
   lastOutlineTurn?: number;
+  lastOutlineByteClock?: number;
+  lastOutlineEntryId?: string;
   lastOutlineLineCount?: number;
   recordedAt: number;
 }
@@ -34,13 +42,29 @@ export class SessionSeenLedger {
   #gitHead: string | undefined;
   #lastCompressMarker = "none";
   #turnCounter = 0;
+  #byteClock = 0;
+  #lastBranchEntryId: string | undefined;
 
   currentTurn(): number {
     return this.#turnCounter;
   }
 
+  currentByteClock(): number {
+    return this.#byteClock;
+  }
+
+  noteDeliveredBytes(bytes: number): void {
+    if (Number.isFinite(bytes) && bytes > 0) {
+      this.#byteClock += Math.trunc(bytes);
+    }
+  }
+
   advanceTurn(branchEntries?: readonly any[]): number {
     if (Array.isArray(branchEntries) && branchEntries.length > 0) {
+      const estBytes = estimateBranchConversationBytes(branchEntries);
+      if (estBytes > this.#byteClock) this.#byteClock = estBytes;
+      const lastId = branchEntries[branchEntries.length - 1]?.id;
+      this.#lastBranchEntryId = typeof lastId === "string" && lastId ? lastId : undefined;
       const branchTurn = branchEntries.filter(
         e => e && e.type === "message" && e.message?.role === "assistant",
       ).length + 1;
@@ -79,11 +103,15 @@ export class SessionSeenLedger {
       if (input.fullDelivered) {
         existing.fullDelivered = true;
         existing.lastFullTurn = turn;
+        existing.lastFullByteClock = this.#byteClock;
+        if (this.#lastBranchEntryId) existing.lastFullEntryId = this.#lastBranchEntryId;
         if (typeof input.lineCount === "number") existing.lastFullLineCount = input.lineCount;
       }
       if (input.outlineDelivered) {
         existing.outlineDelivered = true;
         existing.lastOutlineTurn = turn;
+        existing.lastOutlineByteClock = this.#byteClock;
+        if (this.#lastBranchEntryId) existing.lastOutlineEntryId = this.#lastBranchEntryId;
         if (typeof input.lineCount === "number") existing.lastOutlineLineCount = input.lineCount;
       }
       existing.displayPath = input.displayPath || existing.displayPath;
@@ -97,11 +125,17 @@ export class SessionSeenLedger {
       tag: input.tag,
       intervals: mergeSourceIntervals(validIntervals),
       fullDelivered: Boolean(input.fullDelivered),
-      ...(input.fullDelivered ? { lastFullTurn: turn } : {}),
+      ...(input.fullDelivered ? {
+        lastFullTurn: turn,
+        lastFullByteClock: this.#byteClock,
+        ...(this.#lastBranchEntryId ? { lastFullEntryId: this.#lastBranchEntryId } : {}),
+      } : {}),
       ...(typeof input.lineCount === "number" ? { lastFullLineCount: input.lineCount } : {}),
       ...(input.outlineDelivered ? {
         outlineDelivered: true,
         lastOutlineTurn: turn,
+        lastOutlineByteClock: this.#byteClock,
+        ...(this.#lastBranchEntryId ? { lastOutlineEntryId: this.#lastBranchEntryId } : {}),
         ...(typeof input.lineCount === "number" ? { lastOutlineLineCount: input.lineCount } : {}),
       } : {}),
       recordedAt: Date.now(),
@@ -119,7 +153,9 @@ export class SessionSeenLedger {
     fresh?: boolean;
     dedupe?: "session" | "none";
     maxTurnsAgo?: number;
+    maxBytesAgo?: number;
     currentTurn?: number;
+    branchEntries?: readonly any[];
   }): { elide: boolean; sinceTurn?: number; tag?: string; displayPath?: string; lineCount?: number } {
     if (input.fresh === true || input.dedupe === "none") return { elide: false };
     const entry = this.#entries.get(input.canonicalPath);
@@ -129,6 +165,18 @@ export class SessionSeenLedger {
     const nowTurn = typeof input.currentTurn === "number" ? input.currentTurn : this.#turnCounter;
     const maxAgo = input.maxTurnsAgo ?? 8;
     if (nowTurn - entry.lastFullTurn > maxAgo) {
+      return { elide: false };
+    }
+    const maxBytes = input.maxBytesAgo ?? 48_000;
+    if (entry.lastFullByteClock !== undefined && this.#byteClock - entry.lastFullByteClock > maxBytes) {
+      return { elide: false };
+    }
+    if (
+      entry.lastFullEntryId
+      && Array.isArray(input.branchEntries)
+      && input.branchEntries.length > 0
+      && !input.branchEntries.some(e => String(e?.id ?? "") === entry.lastFullEntryId)
+    ) {
       return { elide: false };
     }
     return {
@@ -151,7 +199,9 @@ export class SessionSeenLedger {
     fresh?: boolean;
     dedupe?: "session" | "none";
     maxTurnsAgo?: number;
+    maxBytesAgo?: number;
     currentTurn?: number;
+    branchEntries?: readonly any[];
   }): { elide: boolean; sinceTurn?: number; tag?: string; displayPath?: string; lineCount?: number } {
     if (input.fresh === true || input.dedupe === "none") return { elide: false };
     const entry = this.#entries.get(input.canonicalPath);
@@ -161,6 +211,18 @@ export class SessionSeenLedger {
     const nowTurn = typeof input.currentTurn === "number" ? input.currentTurn : this.#turnCounter;
     const maxAgo = input.maxTurnsAgo ?? 8;
     if (nowTurn - entry.lastOutlineTurn > maxAgo) {
+      return { elide: false };
+    }
+    const maxBytes = input.maxBytesAgo ?? 48_000;
+    if (entry.lastOutlineByteClock !== undefined && this.#byteClock - entry.lastOutlineByteClock > maxBytes) {
+      return { elide: false };
+    }
+    if (
+      entry.lastOutlineEntryId
+      && Array.isArray(input.branchEntries)
+      && input.branchEntries.length > 0
+      && !input.branchEntries.some(e => String(e?.id ?? "") === entry.lastOutlineEntryId)
+    ) {
       return { elide: false };
     }
     return {
@@ -198,6 +260,49 @@ export class SessionSeenLedger {
 
   has(canonicalPath: string): boolean {
     return this.#entries.has(canonicalPath);
+  }
+
+  hasDigest(canonicalPath: string, digest: string): boolean {
+    const entry = this.#entries.get(canonicalPath);
+    return Boolean(entry && entry.digest === digest);
+  }
+
+  /**
+   * Seed Turn-0 `<project_context>` AGENTS.md files by realpath + live SHA-256 digest
+   * so `read` / `edit` never re-dump convention files already in the system prompt,
+   * while mid-session edits to AGENTS.md change the digest and immediately re-surface.
+   */
+  seedProjectContextConventions(cwd?: string, projectRoot?: string): void {
+    const candidates = new Set<string>();
+    try {
+      const agentHome = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+      candidates.add(join(agentHome, "AGENTS.md"));
+    } catch {}
+    if (cwd) candidates.add(join(cwd, "AGENTS.md"));
+    if (projectRoot) candidates.add(join(projectRoot, "AGENTS.md"));
+    for (const rawPath of candidates) {
+      try {
+        if (!existsSync(rawPath)) continue;
+        const st = statSync(rawPath);
+        if (!st.isFile() || st.size === 0 || st.size > 65_536) continue;
+        const canon = realpathSync(rawPath);
+        const content = readFileSync(canon, "utf8");
+        const digest = computeDigest(content);
+        if (this.hasDigest(canon, digest)) continue;
+        const tag = computeTag(content);
+        const lineCount = content.split(/\r?\n/).length;
+        this.#entries.set(canon, {
+          canonicalPath: canon,
+          displayPath: rawPath,
+          digest,
+          tag,
+          intervals: [{ start: 1, end: Math.max(1, lineCount) }],
+          fullDelivered: false,
+          outlineDelivered: false,
+          recordedAt: Date.now(),
+        });
+      } catch {}
+    }
   }
 
   get(canonicalPath: string): SeenLedgerEntry | undefined {
@@ -257,6 +362,29 @@ export class SessionSeenLedger {
   clear(): void {
     this.#entries.clear();
   }
+}
+
+export function estimateBranchConversationBytes(branchEntries: readonly any[]): number {
+  let total = 0;
+  for (const entry of branchEntries) {
+    const msg = entry?.type === "message" ? entry.message : entry?.message ?? entry;
+    if (!msg) continue;
+    const c = msg.content;
+    if (typeof c === "string") {
+      total += Buffer.byteLength(c, "utf8");
+      continue;
+    }
+    if (!Array.isArray(c)) continue;
+    for (const part of c) {
+      if (!part || typeof part !== "object") continue;
+      if (typeof part.text === "string") total += Buffer.byteLength(part.text, "utf8");
+      else if (typeof part.thinking === "string") total += Buffer.byteLength(part.thinking, "utf8");
+      else if (part.type === "toolCall" && part.arguments) {
+        try { total += Buffer.byteLength(JSON.stringify(part.arguments), "utf8"); } catch {}
+      }
+    }
+  }
+  return total;
 }
 
 const MAX_SESSIONS = 32;

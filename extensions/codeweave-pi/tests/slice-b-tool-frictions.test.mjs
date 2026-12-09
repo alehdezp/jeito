@@ -750,3 +750,59 @@ test("3f. Cycle 5 lossless reuse: boundVerifyOutput folds >10 all-green passing 
   const failedOut = `${greenLines}\n✖ broken_case failed`;
   assert.equal(boundVerifyOutput(failedOut, false).includes("passing test lines elided"), false);
 });
+
+test("4a. EXP-019: batch read hot-window dedupe elides unchanged full files within <=48KB conversation distance, re-delivers after >48KB distance or compress, and seeds Turn-0 AGENTS.md by digest", async (t) => {
+  const dir = makeTempDir("jeito-exp019-delta-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "sub"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), '{"name":"exp019"}\n', "utf8");
+  writeFileSync(join(dir, "AGENTS.md"), "# Root AGENTS already in Turn-0 project_context\n", "utf8");
+  writeFileSync(join(dir, "sub", "AGENTS.md"), "# Subfolder convention v1\nAlways check invariants.\n", "utf8");
+  const aLines = Array.from({ length: 30 }, (_, i) => `export const a_${i} = ${i};`).join("\n") + "\n";
+  const bLines = Array.from({ length: 28 }, (_, i) => `export const b_${i} = "${i}";`).join("\n") + "\n";
+  writeFileSync(join(dir, "sub", "a.ts"), aLines, "utf8");
+  writeFileSync(join(dir, "sub", "b.ts"), bLines, "utf8");
+
+  const reg = makeRegistry();
+  const callRead = async (args, id = `r-${Date.now()}`) => {
+    const out = await reg.get("read").execute(id, args, undefined, undefined, sessionCtx);
+    return out.content.map((c) => c.text || "").join("\n");
+  };
+  const branch = [
+    { id: "m1", type: "message", message: { role: "user", content: [{ type: "text", text: "inspect sub/" }] } },
+  ];
+  const sessionCtx = {
+    cwd: dir,
+    hasUI: false,
+    sessionManager: {
+      getSessionId: () => "sess-exp019-1",
+      getBranch: () => branch,
+    },
+  };
+
+  // Turn 1 batch read: delivers full a.ts + sub/AGENTS.md, NEVER root AGENTS.md!
+  const r1 = await callRead({ paths: ["sub/a.ts", "sub/b.ts"] }, "c1");
+  assert.match(r1, /export const a_0 = 0;/);
+  assert.match(r1, /export const b_0 = "0";/);
+  assert.match(r1, /Subfolder convention v1/);
+  assert.doesNotMatch(r1, /Root AGENTS already in Turn-0/, "root AGENTS.md must not be re-dumped");
+  branch.push({ id: "m2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } });
+
+  // Turn 2 batch read within <=48KB hot window: elides unchanged a.ts while fresh:true or new edits deliver full bytes!
+  writeFileSync(join(dir, "sub", "b.ts"), bLines + "export const b_extra = true;\n", "utf8");
+  const r2 = await callRead({ paths: ["sub/a.ts", "sub/b.ts"] }, "c2");
+  assert.match(r2, /sub\/a\.ts#[0-9A-F]{8} — unchanged in active context/);
+  assert.doesNotMatch(r2, /export const a_15 = 15;/, "unchanged hot batch sibling must elide body");
+  assert.match(r2, /export const b_extra = true;/, "modified sibling in same batch must render in full");
+  assert.doesNotMatch(r2, /Subfolder convention v1/, "unchanged sub/AGENTS.md shown once");
+
+  // Editing sub/AGENTS.md mid-session changes its digest and immediately re-surfaces it!
+  writeFileSync(join(dir, "sub", "AGENTS.md"), "# Subfolder convention v2 UPDATED\n", "utf8");
+  const r2b = await callRead({ path: "sub/b.ts:1..5" }, "c2b");
+  assert.match(r2b, /Subfolder convention v2 UPDATED/, "edited subfolder AGENTS.md must re-surface");
+
+  // When >48KB of tool/conversation logs scroll by, hot-window dedupe expires automatically so Turn-38 never guesses from cold attention!
+  branch.push({ id: "m3", type: "message", message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "X".repeat(55_000) }] } });
+  const r3 = await callRead({ paths: ["sub/a.ts"] }, "c3");
+  assert.match(r3, /export const a_15 = 15;/, "past 48KB conversation distance, fresh bytes must be re-delivered");
+});
