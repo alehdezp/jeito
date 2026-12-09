@@ -967,3 +967,45 @@ test("Step 0A invariant: NO stall-guard recovery path (stall, length_spiral, len
   assert.equal(getThinkingLevel(), "xhigh");
   assert.deepEqual(thinkingLevelChanges, []);
 });
+
+test("EXP-026: salvages non-degenerate giant <thinking> traces across MALFORMED_RESPONSE and length_spiral wipes without re-seeding degenerate loops", async () => {
+  // 1. Healthy >400ch thinking interrupted by MALFORMED_RESPONSE -> recovers with salvaged head+tail checkpoint
+  const richThinking =
+    "Step 1: Verified Housecall Pro offline mode is strictly view-only and Open API requires MAX ($329/mo).\n" +
+    "Step 2: Checked OpenAI Realtime COGS across 10 techs x 15 min/day = $237/mo vs $29/mo flat plan -> negative gross margin.\n".repeat(4) +
+    "Final conclusion before tool call cut off: recommend local IndexedDB audio outbox + $129/$199 shop-band pricing.";
+  const malformedMsg = {
+    role: "assistant",
+    content: [{ type: "thinking", thinking: richThinking }],
+    stopReason: "error",
+    errorMessage: "Provider stopped with: MALFORMED_RESPONSE",
+    timestamp: 70_001,
+  };
+  const { sent, handlers, api } = makeApi({ initialThinkingLevel: "high" });
+  stallGuard(api);
+  const ctx = makeCtx([malformedMsg]);
+  handlers.turn_end?.({ message: malformedMsg }, ctx);
+  handlers.agent_end?.({ messages: [malformedMsg] }, ctx);
+  await handlers.agent_settled?.({}, ctx);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].content, /\[Salvaged reasoning from interrupted turn/);
+  assert.match(sent[0].content, /Housecall Pro offline mode/);
+  assert.match(sent[0].content, /Final conclusion before tool call cut off/);
+
+  // 2. Degenerate 6x-repeated loop phrase in <thinking> -> NEVER re-seeded into recovery prompt
+  const loopPhrase = "We must recalculate the exact same cyclical retry counter from the beginning now.";
+  const degenerateMsg = {
+    role: "assistant",
+    content: [{ type: "thinking", thinking: Array.from({ length: 8 }, () => loopPhrase).join(" ") }],
+    stopReason: "length",
+    timestamp: 70_002,
+  };
+  const s2 = makeApi({ initialThinkingLevel: "high" });
+  stallGuard(s2.api);
+  const ctx2 = makeCtx([degenerateMsg]);
+  s2.handlers.turn_end?.({ message: degenerateMsg }, ctx2);
+  s2.handlers.agent_end?.({ messages: [degenerateMsg] }, ctx2);
+  await s2.handlers.agent_settled?.({}, ctx2);
+  assert.equal(s2.sent.length, 1);
+  assert.doesNotMatch(s2.sent[0].content, /\[Salvaged reasoning from interrupted turn/);
+});

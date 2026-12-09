@@ -39,8 +39,12 @@ export interface FinalAssistantMessage {
 /** Tag written by the stall watchdog when it aborts a silent provider stream. */
 const STALL_TAG_PATTERN = /\[stall-watchdog-retry\]/;
 
-/** Error emitted when an upstream provider terminates a turn at its CONTINUATION limit. */
-const CONTINUATION_STOP_PATTERN = /\bProvider stopped with:\s*CONTINUATION\b/i;
+/** Error emitted when an upstream provider terminates a turn at its CONTINUATION limit or malformed call boundary. */
+const CONTINUATION_STOP_PATTERN = /\b(?:Provider stopped with:\s*CONTINUATION|MALFORMED_(?:RESPONSE|FUNCTION_CALL))\b/i;
+
+export const SALVAGED_THINKING_MIN_CHARS = 400;
+export const SALVAGED_THINKING_HEAD_CHARS = 1_100;
+export const SALVAGED_THINKING_TAIL_CHARS = 2_500;
 
 export const MAX_CONSECUTIVE_LENGTH_SPIRALS = 2;
 export const MAX_CONSECUTIVE_CONTINUATIONS = 2;
@@ -52,7 +56,6 @@ export const THINKING_SPIRAL_TAIL_WINDOW = 4_000;
 export const THINKING_DEGENERATE_CLAUSE_MIN_CHARS = 45;
 export const THINKING_DEGENERATE_CLAUSE_MIN_WORDS = 7;
 export const THINKING_DEGENERATE_CLAUSE_MIN_REPEATS = 5;
-
 export const STALL_CONTINUE_PROMPT =
   "Continue from where you left off. The previous attempt was cut off by a stalled provider stream; do not repeat work that is already complete.";
 
@@ -99,6 +102,50 @@ export function countDegenerateClauseRepeats(text: string): number {
     if (count > maxRepeats) maxRepeats = count;
   }
   return maxRepeats;
+}
+
+/**
+ * Salvages non-degenerate `<thinking>` reasoning from an interrupted/wiped turn so retries
+ * continue from established conclusions rather than restarting a 20K–65K derivation from zero.
+ * Returns empty string on short (<400 ch) traces or degenerate repeating loops.
+ */
+export function extractSalvagedThinkingCheckpoint(
+  message: FinalAssistantMessage | undefined,
+  streamedHead = "",
+  streamedTail = "",
+  streamedChars = 0,
+): string {
+  let full = "";
+  const blocks = Array.isArray(message?.content) ? message.content : [];
+  for (const b of blocks) {
+    if (b?.type === "thinking" && typeof (b as { thinking?: unknown }).thinking === "string") {
+      full += (full ? "\n" : "") + (b as { thinking: string }).thinking;
+    }
+  }
+  full = full.trim();
+  const totalLen = full.length || streamedChars;
+  if (totalLen < SALVAGED_THINKING_MIN_CHARS) return "";
+  const tailSample = full ? full.slice(-THINKING_SPIRAL_TAIL_WINDOW) : streamedTail.slice(-THINKING_SPIRAL_TAIL_WINDOW);
+  if (tailSample.trim().split(/\s+/).filter(Boolean).length < 12) return "";
+  if (countDegenerateClauseRepeats(tailSample) >= THINKING_DEGENERATE_CLAUSE_MIN_REPEATS) {
+    return "";
+  }
+  let excerpt = "";
+  if (full) {
+    if (full.length <= SALVAGED_THINKING_HEAD_CHARS + SALVAGED_THINKING_TAIL_CHARS + 80) {
+      excerpt = full;
+    } else {
+      excerpt = `${full.slice(0, SALVAGED_THINKING_HEAD_CHARS).trimEnd()}\n… [middle reasoning elided] …\n${full.slice(-SALVAGED_THINKING_TAIL_CHARS).trimStart()}`;
+    }
+  } else {
+    const h = streamedHead.trim();
+    const t = streamedTail.trim();
+    if (!h && !t) return "";
+    excerpt = h && t && t !== h && !t.startsWith(h)
+      ? `${h.slice(0, SALVAGED_THINKING_HEAD_CHARS)}\n… [middle reasoning elided] …\n${t.slice(-SALVAGED_THINKING_TAIL_CHARS)}`
+      : (t || h).slice(-(SALVAGED_THINKING_HEAD_CHARS + SALVAGED_THINKING_TAIL_CHARS));
+  }
+  return `\n\n[Salvaged reasoning from interrupted turn — do NOT restart derivation from zero; continue directly from these established conclusions]:\n${excerpt}`;
 }
 
 const MUTATING_OR_EXECUTING_TOOLS = new Set(["edit", "write", "bash"]);
@@ -213,7 +260,9 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
   // Clock anchors strictly to the FIRST `thinking_delta`, never turn_start/prefill latency.
   let firstThinkingAt: number | undefined;
   let thinkingChars = 0;
+  let thinkingHead = "";
   let thinkingTail = "";
+  let pendingSalvagedThinking = "";
   let hasActionTokens = false;
   let abortDispatchedThisTurn = false;
   let lastLoopCheckChars = 0;
@@ -223,12 +272,18 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
   const resetStreamWatchdog = () => {
     firstThinkingAt = undefined;
     thinkingChars = 0;
+    thinkingHead = "";
     thinkingTail = "";
     hasActionTokens = false;
     abortDispatchedThisTurn = false;
     lastLoopCheckChars = 0;
   };
 
+  const withSalvagedThinking = (basePrompt: string): string => {
+    const salvaged = pendingSalvagedThinking;
+    pendingSalvagedThinking = "";
+    return salvaged ? `${basePrompt}${salvaged}` : basePrompt;
+  };
   const resolveActiveToolNames = (ctx: any): string[] | undefined => {
     if (typeof ctx?.getActiveTools === "function") {
       const fromCtxFn = extractToolNames(ctx.getActiveTools());
@@ -258,6 +313,7 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
     consecutivePartialLength = 0;
     consecutiveEmptyThinkingStops = 0;
     pendingLengthSpiralSteer = false;
+    pendingSalvagedThinking = "";
     warnedExhausted = false;
   };
 
@@ -340,6 +396,9 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
 
     if (firstThinkingAt === undefined) firstThinkingAt = now();
     thinkingChars += delta.length;
+    if (thinkingHead.length < SALVAGED_THINKING_HEAD_CHARS) {
+      thinkingHead += delta.slice(0, SALVAGED_THINKING_HEAD_CHARS - thinkingHead.length);
+    }
     thinkingTail += delta;
     if (thinkingTail.length > THINKING_SPIRAL_TAIL_WINDOW * 2) {
       thinkingTail = thinkingTail.slice(-THINKING_SPIRAL_TAIL_WINDOW);
@@ -380,22 +439,23 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
   pi.on("context", (event: any) => {
     if (!pendingLengthSpiralSteer || !Array.isArray(event?.messages)) return undefined;
     pendingLengthSpiralSteer = false;
+    const recoveryPrompt = withSalvagedThinking(LENGTH_SPIRAL_CONTINUE_PROMPT);
     const msgs = event.messages.slice();
     const lastIdx = msgs.length - 1;
     const last = lastIdx >= 0 ? msgs[lastIdx] : undefined;
     if (last && last.role === "user") {
       const cloned = structuredClone(last);
       if (typeof cloned.content === "string") {
-        cloned.content = `${cloned.content}\n\n${LENGTH_SPIRAL_CONTINUE_PROMPT}`;
+        cloned.content = `${cloned.content}\n\n${recoveryPrompt}`;
       } else if (Array.isArray(cloned.content)) {
-        cloned.content.push({ type: "text", text: `\n\n${LENGTH_SPIRAL_CONTINUE_PROMPT}` });
+        cloned.content.push({ type: "text", text: `\n\n${recoveryPrompt}` });
       }
       msgs[lastIdx] = cloned;
       return { messages: msgs };
     }
     msgs.push({
       role: "user",
-      content: [{ type: "text", text: LENGTH_SPIRAL_CONTINUE_PROMPT }],
+      content: [{ type: "text", text: recoveryPrompt }],
       timestamp: Date.now(),
     });
     return { messages: msgs };
@@ -409,7 +469,7 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
     return {
       message: {
         customType: "stall-guard-length-recovery",
-        content: LENGTH_SPIRAL_CONTINUE_PROMPT,
+        content: withSalvagedThinking(LENGTH_SPIRAL_CONTINUE_PROMPT),
         display: false,
       },
     };
@@ -418,10 +478,14 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
   pi.on("turn_end", (event: any) => {
     const msg = event?.message as FinalAssistantMessage | undefined;
     const kind = classifyStalledTurn(msg);
+    if (kind === "length_spiral" || kind === "continuation" || kind === "stall" || kind === "empty_thinking_stop") {
+      pendingSalvagedThinking = extractSalvagedThinkingCheckpoint(msg, thinkingHead, thinkingTail, thinkingChars);
+    }
     if (kind === "length_spiral") {
       pendingLengthSpiralSteer = true;
     } else if (kind === "progress") {
       pendingLengthSpiralSteer = false;
+      pendingSalvagedThinking = "";
       const blocks = Array.isArray(msg?.content) ? msg.content : [];
       const hasProgress =
         msg?.stopReason === "toolUse"
@@ -472,6 +536,9 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
       || kind === "empty_thinking_stop"
       || kind === "continuation"
     ) {
+      if (!pendingSalvagedThinking) {
+        pendingSalvagedThinking = extractSalvagedThinkingCheckpoint(last, thinkingHead, thinkingTail, thinkingChars);
+      }
       stalledAt = last.timestamp;
       stalledKind = kind;
       return;
@@ -532,7 +599,7 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
         return;
       }
       consecutiveContinuations += 1;
-      pi.sendUserMessage(CONTINUATION_CONTINUE_PROMPT, { deliverAs: "followUp" });
+      pi.sendUserMessage(withSalvagedThinking(CONTINUATION_CONTINUE_PROMPT), { deliverAs: "followUp" });
       return;
     }
 
@@ -549,7 +616,7 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
         return;
       }
       consecutiveLengthSpirals += 1;
-      pi.sendUserMessage(LENGTH_SPIRAL_CONTINUE_PROMPT, { deliverAs: "followUp" });
+      pi.sendUserMessage(withSalvagedThinking(LENGTH_SPIRAL_CONTINUE_PROMPT), { deliverAs: "followUp" });
       return;
     }
 
@@ -583,7 +650,7 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
         return;
       }
       consecutiveEmptyThinkingStops += 1;
-      pi.sendUserMessage(EMPTY_THINKING_CONTINUE_PROMPT, { deliverAs: "followUp" });
+      pi.sendUserMessage(withSalvagedThinking(EMPTY_THINKING_CONTINUE_PROMPT), { deliverAs: "followUp" });
       return;
     }
 
@@ -599,7 +666,7 @@ export default function stallGuard(pi: ExtensionAPI, options: StallGuardOptions 
     }
 
     consecutiveResumes += 1;
-    pi.sendUserMessage(STALL_CONTINUE_PROMPT, { deliverAs: "followUp" });
+    pi.sendUserMessage(withSalvagedThinking(STALL_CONTINUE_PROMPT), { deliverAs: "followUp" });
   });
 
   if (typeof pi.registerCommand === "function") {
