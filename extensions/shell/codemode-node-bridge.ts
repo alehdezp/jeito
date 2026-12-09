@@ -2449,14 +2449,40 @@ if (SOCK && TOKEN) {
       const p = a && typeof a === "object" ? a : (typeof a === "string" && typeof b === "string" ? { id: a, challenge: b } : { challenge: String(a ?? "") });
       return await _rt("intent.poke", p);
     },
+    async collide(a, b) {
+      const p = a && typeof a === "object" ? a : (typeof a === "string" && typeof b === "string" ? { id: a, challenge: b } : { challenge: String(a ?? "") });
+      return await _rt("intent.collide", p);
+    },
+    async reaudit(o = {}) {
+      const p = typeof o === "string" ? { builtSummary: o } : (o && typeof o === "object" ? o : {});
+      return await _rt("intent.reaudit", p);
+    },
     async spine() { return await _rt("intent.spine", {}); },
     async current() { return await _rt("intent.current", {}); },
     async pin(a, opts = {}) {
       const p = typeof a === "string" ? { outcome: a, ...(opts && typeof opts === "object" ? opts : {}) } : (a && typeof a === "object" ? a : {});
       return await _rt("intent.pin", p);
     },
+    async tree(a, opts = {}) {
+      const p = typeof a === "string" ? { soul: a, ...(opts && typeof opts === "object" ? opts : {}) } : (a && typeof a === "object" ? a : {});
+      return await _rt("intent.tree", p);
+    },
+    async subgoal(a, opts = {}) {
+      const p = typeof a === "string" ? { id: a, ...(opts && typeof opts === "object" ? opts : {}) } : (a && typeof a === "object" ? a : {});
+      return await _rt("intent.subgoal", p);
+    },
+    async disagree(a, opts = {}) {
+      const p = typeof a === "string" ? { topic: a, ...(opts && typeof opts === "object" ? opts : {}) } : (a && typeof a === "object" ? a : {});
+      return await _rt("intent.disagree", p);
+    },
   };
   globalThis.council = globalThis.intent;
+  globalThis.team = {
+    async roster() { return await _rt("team.roster", {}); },
+    async markFailure(z) { return await _rt("team.markFailure", typeof z === "string" ? { target: z } : (z && typeof z === "object" ? z : {})); },
+    async evict(z) { return await _rt("team.evict", typeof z === "string" ? { target: z } : (z && typeof z === "object" ? z : {})); },
+    async prepareAssignment(opts = {}) { return await _rt("team.prepareAssignment", opts); },
+  };
 
   // Native sessions.* transcript inspector
   globalThis.sessions = {

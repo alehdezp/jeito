@@ -18,7 +18,20 @@ import { transpileCodemodeRawLiterals } from "./codemode-raw-literals.ts";
 import { normalizeCodemodeArgs, normalizeEditArgs, normalizeJobsArgs } from "./intent-normalizer.ts";
 import { evaluateProbe, loadSavedProbes, normalizeProbeCallArgs, removeContinuousProbe, runSavedProbes, saveContinuousProbe } from "./codemode-resilient-loader.ts";
 import { handleS1LocalFallbackOp } from "./codemode-s1-fallback.ts";
-import { executeIntentPin, executeIntentPoke, executeIntentSpar, extractSessionIntentSpine } from "./codemode-council.ts";
+import {
+  executeCouncilReaudit,
+  executeIntentDisagree,
+  executeIntentPin,
+  executeIntentPoke,
+  executeIntentSpar,
+  executeIntentSubgoal,
+  executeIntentTree,
+  executeTeamEvict,
+  executeTeamMarkFailure,
+  executeTeamPrepareAssignment,
+  executeTeamRoster,
+  extractSessionIntentSpine,
+} from "./codemode-council.ts";
 import {
   buildEgoSpaceMethodSource,
   buildEgoTabMethodSource,
@@ -3737,27 +3750,57 @@ export function registerShellBridgeOps(options: {
   if (!bridge.has("intent.pin")) {
     bridge.set("intent.pin", async (args, ctx) => executeIntentPin(args, ctx, kvFor(ctx)));
   }
+  if (!bridge.has("intent.tree")) {
+    bridge.set("intent.tree", async (args, ctx) => executeIntentTree(args, ctx, kvFor(ctx)));
+  }
+  if (!bridge.has("intent.subgoal")) {
+    bridge.set("intent.subgoal", async (args, ctx) => executeIntentSubgoal(args, ctx, kvFor(ctx)));
+  }
+  if (!bridge.has("intent.disagree")) {
+    bridge.set("intent.disagree", async (args, ctx) => executeIntentDisagree(args, ctx, kvFor(ctx)));
+  }
+  const resolveCouncilAttachHandle = (ctx: any) => (handle: string) => {
+    if (handle === "intent:current" || handle === "intent:spine") {
+      return extractSessionIntentSpine(ctx, 10, kvFor(ctx)).capsule;
+    }
+    const fsStore = getFrameStore(ctx);
+    if (/^diff:/i.test(handle)) {
+      const rev = handle.slice(5).trim() || "HEAD";
+      try {
+        return execFileSync("git", ["diff", rev], { cwd: ctx?.cwd ?? process.cwd(), encoding: "utf8", maxBuffer: 2 * 1024 * 1024 }).slice(0, 10_000);
+      } catch {
+        return undefined;
+      }
+    }
+    return fsStore.resolveRawText(handle).text;
+  };
   if (!bridge.has("intent.spar")) {
     bridge.set("intent.spar", async (args, ctx, signal) =>
-      executeIntentSpar(args, ctx, kvFor(ctx), signal, (handle) => {
-        if (handle === "intent:current" || handle === "intent:spine") {
-          return extractSessionIntentSpine(ctx, 10, kvFor(ctx)).capsule;
-        }
-        const fsStore = getFrameStore(ctx);
-        if (/^diff:/i.test(handle)) {
-          const rev = handle.slice(5).trim() || "HEAD";
-          try {
-            return execFileSync("git", ["diff", rev], { cwd: ctx?.cwd ?? process.cwd(), encoding: "utf8", maxBuffer: 2 * 1024 * 1024 }).slice(0, 10_000);
-          } catch {
-            return undefined;
-          }
-        }
-        return fsStore.resolveRawText(handle).text;
-      }),
+      executeIntentSpar(args, ctx, kvFor(ctx), signal, resolveCouncilAttachHandle(ctx)),
     );
   }
   if (!bridge.has("intent.poke")) {
     bridge.set("intent.poke", async (args, ctx, signal) => executeIntentPoke(args, ctx, kvFor(ctx), signal));
+  }
+  if (!bridge.has("intent.collide")) {
+    bridge.set("intent.collide", async (args, ctx, signal) => executeIntentPoke(args, ctx, kvFor(ctx), signal));
+  }
+  if (!bridge.has("intent.reaudit")) {
+    bridge.set("intent.reaudit", async (args, ctx, signal) =>
+      executeCouncilReaudit(args, ctx, kvFor(ctx), signal, resolveCouncilAttachHandle(ctx)),
+    );
+  }
+  if (!bridge.has("team.roster")) {
+    bridge.set("team.roster", async (args, ctx) => executeTeamRoster(args, kvFor(ctx)));
+  }
+  if (!bridge.has("team.markFailure")) {
+    bridge.set("team.markFailure", async (args, ctx) => executeTeamMarkFailure(args, kvFor(ctx)));
+  }
+  if (!bridge.has("team.evict")) {
+    bridge.set("team.evict", async (args, ctx) => executeTeamEvict(args, kvFor(ctx)));
+  }
+  if (!bridge.has("team.prepareAssignment")) {
+    bridge.set("team.prepareAssignment", async (args, ctx) => executeTeamPrepareAssignment(args, ctx, kvFor(ctx)));
   }
   // Wave C2: Native sessions.* transcript API (restricted strictly to host sessions root; caller rootDir forbidden)
   const rejectCallerSessionsRootDir = (args: any): { ok: false; error: string } | undefined => {
@@ -4213,7 +4256,8 @@ export const CODEMODE_PRELUDE =
   `if(!globalThis.ego){const _egoFwd=(res)=>{if(res&&res.image&&typeof res.image==="object"&&res.image.type==="image"&&typeof res.image.data==="string"&&typeof image==="function"){try{image(res.image);const imgPath=res.pngPath||res.stripPath||res.compositePath||res.screenshotPath;return{...res,image:{forwarded:true,mimeType:res.image.mimeType,...(imgPath?{path:imgPath}:{})}};}catch{}}return res;};const _egoBl=(urlOrOpts,opts={})=>{const p=typeof urlOrOpts==="string"?{url:urlOrOpts,...(opts&&typeof opts==="object"?opts:{})}:{...(urlOrOpts&&typeof urlOrOpts==="object"?urlOrOpts:{}),...(opts&&typeof opts==="object"?opts:{})};return p;};globalThis.ego={async run(jsBody,opts={}){const isFn=typeof jsBody==="function";const code=isFn?Function.prototype.toString.call(jsBody):String(jsBody??"");return _egoFwd(await _rt("ego.run",{code,...(isFn?{isFn:true}:{}),...(opts&&typeof opts==="object"?opts:{})}));},async xray(opts={}){return _egoFwd(await _rt("ego.xray",opts&&typeof opts==="object"?opts:{}));},async captureStrip(opts={}){return _egoFwd(await _rt("ego.captureStrip",opts&&typeof opts==="object"?opts:{}));},async visualDiff(opts={}){return _egoFwd(await _rt("ego.visualDiff",opts&&typeof opts==="object"?opts:{}));},async compare(spec={}){return _egoFwd(await _rt("ego.compare",spec&&typeof spec==="object"?spec:{}));},async snapshot(opts={}){return await _rt("ego.snapshot",opts&&typeof opts==="object"?opts:{});},async act(ref,action,opts={}){const p=ref&&typeof ref==="object"&&!Array.isArray(ref)?{...ref}:{ref:String(ref??""),action,...(opts&&typeof opts==="object"?opts:{})};return _egoFwd(await _rt("ego.act",p));},async inspect(opts={}){const p=typeof opts==="string"?{url:opts}:(opts&&typeof opts==="object"?opts:{});return await _rt("ego.inspect",p);},async actSequence(steps,opts={}){const p=Array.isArray(steps)?{steps,...(opts&&typeof opts==="object"?opts:{})}:{...(steps&&typeof steps==="object"?steps:{}),...(opts&&typeof opts==="object"?opts:{})};return await _rt("ego.actSequence",p);},async baselineLock(urlOrOpts,opts={}){return _egoFwd(await _rt("ego.baselineLock",_egoBl(urlOrOpts,opts)));},async lockBaseline(urlOrOpts,opts={}){return _egoFwd(await _rt("ego.lockBaseline",_egoBl(urlOrOpts,opts)));},async state(){return await _rt("ego.state",{});},async reset(){return await _rt("ego.reset",{});},async available(){return await _rt("ego.available",{});},${buildEgoTabMethodSource("_rt", "_egoFwd")},${buildEgoSpaceMethodSource("_rt", "_egoFwd")}};if(!globalThis.visual){globalThis.visual={async compare(spec={}){return _egoFwd(await _rt("visual.compare",spec&&typeof spec==="object"?spec:{}));}};}}` +
   `if(!globalThis.sessions){globalThis.sessions={async list(opts={}){return await _rt("sessions.list",opts&&typeof opts==="object"?opts:{});},async live(opts={}){return await _rt("sessions.live",opts&&typeof opts==="object"?opts:{});},async digest(target,opts={}){return await _rt("sessions.digest",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async errors(target,opts={}){return await _rt("sessions.errors",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async turns(target,opts={}){return await _rt("sessions.turns",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async peek(target,opts={}){return await _rt("sessions.peek",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});},async xray(target,opts={}){return await _rt("sessions.xray",{target:String(target??""),...(opts&&typeof opts==="object"?opts:{})});}};}` +
   `if(!globalThis.delta){const _do=(o)=>{if(!o||typeof o!=="object")return{};const{env:_e,binPath:_b,...r}=o;return r;};globalThis.delta={async status(opts={}){return await _rt("delta.status",_do(opts));},async blame(path,opts={}){return await _rt("delta.blame",{..._do(opts),path:String(path??"")});},async notes(path,opts={}){return await _rt("delta.notes",{..._do(opts),path:String(path??"")});},async noteAdd(path,opts={}){return await _rt("delta.noteAdd",{..._do(opts),path:String(path??"")});},async why(path,opts={}){return await _rt("delta.why",{..._do(opts),path:String(path??"")});},async search(query="",opts={}){return await _rt("delta.search",{..._do(opts),query:String(query??"")});},async show(thread,opts={}){return await _rt("delta.show",{..._do(opts),thread});},async tree(thread,opts={}){return await _rt("delta.tree",{..._do(opts),...(thread!==undefined?{thread}:{})});},async send(thread,message,opts={}){return await _rt("delta.send",{..._do(opts),thread:String(thread??""),message:String(message??"")});},async fork(opts={}){return await _rt("delta.fork",_do(opts));},async merge(child,opts={}){return await _rt("delta.merge",{..._do(opts),child:String(child??"")});},async aliasCommit(newRev,oldRev,opts={}){return await _rt("delta.aliasCommit",{..._do(opts),newRev:String(newRev??""),oldRev:String(oldRev??"")});}};}` +
-  `if(!globalThis.intent){const _iw=(t,o={})=>{const ex=o&&typeof o==="object"?o:{};if(typeof t==="string"){const s=t.trim();const i=s.indexOf("::");if(i>0)return{path:s.slice(0,i).trim(),symbol:s.slice(i+2).trim(),...ex};if(!/\\s/.test(s)&&!/^[a-zA-Z]+:\\/\\//.test(s)){const cm=/^(.+?\\.[A-Za-z0-9]{1,8}|[^:\\s]*\\/[^:\\s]+):([A-Za-z_$][A-Za-z0-9_$.#]*|\\d+(?:[-.]\\.?\\d+)?)$/.exec(s);if(cm)return{path:cm[1].trim(),symbol:cm[2].trim(),...ex};if(s.includes("/")||/\\.[A-Za-z0-9]{1,8}$/.test(s))return{path:s,...ex};}return{query:s,...ex};}return t&&typeof t==="object"?{...t,...ex}:{...ex};};const _ie=(e,o={})=>{const ex=o&&typeof o==="object"?o:{};return typeof e==="string"?{text:e,...ex}:(e&&typeof e==="object"?{...e,...ex}:{...ex});};const _is=(q,o={})=>typeof q==="string"?{question:q,...(o&&typeof o==="object"?o:{})}:(q&&typeof q==="object"?q:{});const _ip=(a,b)=>a&&typeof a==="object"?a:(typeof a==="string"&&typeof b==="string"?{id:a,challenge:b}:{challenge:String(a??"")});const _ipin=(a,o={})=>typeof a==="string"?{outcome:a,...(o&&typeof o==="object"?o:{})}:(a&&typeof a==="object"?a:{});globalThis.intent={async why(target,opts={}){return await _rt("intent.why",_iw(target,opts));},async record(entry,opts={}){return await _rt("intent.record",_ie(entry,opts));},async assumption(entry,opts={}){return await _rt("intent.assumption",_ie(entry,opts));},async spar(q,opts={}){return await _rt("intent.spar",_is(q,opts));},async poke(a,b){return await _rt("intent.poke",_ip(a,b));},async spine(){return await _rt("intent.spine",{});},async current(){return await _rt("intent.current",{});},async pin(a,opts={}){return await _rt("intent.pin",_ipin(a,opts));}};}if(!globalThis.council)globalThis.council=globalThis.intent;` +
+  `if(!globalThis.intent){const _iw=(t,o={})=>{const ex=o&&typeof o==="object"?o:{};if(typeof t==="string"){const s=t.trim();const i=s.indexOf("::");if(i>0)return{path:s.slice(0,i).trim(),symbol:s.slice(i+2).trim(),...ex};if(!/\\s/.test(s)&&!/^[a-zA-Z]+:\\/\\//.test(s)){const cm=/^(.+?\\.[A-Za-z0-9]{1,8}|[^:\\s]*\\/[^:\\s]+):([A-Za-z_$][A-Za-z0-9_$.#]*|\\d+(?:[-.]\\.?\\d+)?)$/.exec(s);if(cm)return{path:cm[1].trim(),symbol:cm[2].trim(),...ex};if(s.includes("/")||/\\.[A-Za-z0-9]{1,8}$/.test(s))return{path:s,...ex};}return{query:s,...ex};}return t&&typeof t==="object"?{...t,...ex}:{...ex};};const _ie=(e,o={})=>{const ex=o&&typeof o==="object"?o:{};return typeof e==="string"?{text:e,...ex}:(e&&typeof e==="object"?{...e,...ex}:{...ex});};const _is=(q,o={})=>typeof q==="string"?{question:q,...(o&&typeof o==="object"?o:{})}:(q&&typeof q==="object"?q:{});const _ip=(a,b)=>a&&typeof a==="object"?a:(typeof a==="string"&&typeof b==="string"?{id:a,challenge:b}:{challenge:String(a??"")});const _ipin=(a,o={})=>typeof a==="string"?{outcome:a,...(o&&typeof o==="object"?o:{})}:(a&&typeof a==="object"?a:{});globalThis.intent={async why(target,opts={}){return await _rt("intent.why",_iw(target,opts));},async record(entry,opts={}){return await _rt("intent.record",_ie(entry,opts));},async assumption(entry,opts={}){return await _rt("intent.assumption",_ie(entry,opts));},async spar(q,opts={}){return await _rt("intent.spar",_is(q,opts));},async poke(a,b){return await _rt("intent.poke",_ip(a,b));},async collide(a,b){return await _rt("intent.collide",_ip(a,b));},async reaudit(o={}){return await _rt("intent.reaudit",typeof o==="string"?{builtSummary:o}:(o&&typeof o==="object"?o:{}));},async spine(){return await _rt("intent.spine",{});},async current(){return await _rt("intent.current",{});},async pin(a,opts={}){return await _rt("intent.pin",_ipin(a,opts));},async tree(a,opts={}){const p=typeof a==="string"?{soul:a,...(opts&&typeof opts==="object"?opts:{})}:(a&&typeof a==="object"?a:{});return await _rt("intent.tree",p);},async subgoal(a,opts={}){const p=typeof a==="string"?{id:a,...(opts&&typeof opts==="object"?opts:{})}:(a&&typeof a==="object"?a:{});return await _rt("intent.subgoal",p);},async disagree(a,opts={}){const p=typeof a==="string"?{topic:a,...(opts&&typeof opts==="object"?opts:{})}:(a&&typeof a==="object"?a:{});return await _rt("intent.disagree",p);}};}if(!globalThis.council)globalThis.council=globalThis.intent;` +
+  `if(!globalThis.team){globalThis.team={async roster(){return await _rt("team.roster",{});},async markFailure(z){return await _rt("team.markFailure",typeof z==="string"?{target:z}:(z&&typeof z==="object"?z:{}));},async evict(z){return await _rt("team.evict",typeof z==="string"?{target:z}:(z&&typeof z==="object"?z:{}));},async assign(opts={}){const plan=await _rt("team.prepareAssignment",opts);if(!plan||plan.ok===false)return plan;if(plan.mode==="send_persistent"&&typeof tools?.subagent_send==="function"){return{...plan,dispatched:await tools.subagent_send({name:plan.name,message:plan.message,...(Array.isArray(opts.attach)?{attach:opts.attach}:{})})};}if(plan.mode==="resume_session"&&plan.sessionPath&&typeof tools?.subagent_resume==="function"){return{...plan,dispatched:await tools.subagent_resume({sessionPath:plan.sessionPath,name:plan.name,message:plan.message,...(Array.isArray(opts.attach)?{attach:opts.attach}:{})})};}if(typeof tools?.subagent==="function"){return{...plan,dispatched:await tools.subagent({name:plan.name,zone:plan.zone,task:plan.task,...(opts.model?{model:opts.model}:{}),...(opts.thinking?{thinking:opts.thinking}:{}),...(opts.tools?{tools:opts.tools}:{}),...(opts.delivery?{delivery:opts.delivery}:{}),...(Array.isArray(opts.attach)?{attach:opts.attach}:{})})};}return plan;}};}` +
   `if(!globalThis.web)globalThis.web={async search(query,opts={}){return await tools.web_search({query,...opts});},async fetch(urls,opts={}){return await tools.web_fetch({urls:Array.isArray(urls)?urls:[urls],...opts});}};` +
   buildLabClientJsSnippet() +
   // Fluent Thenable Pipe<T> & Zero-Ceremony Top-Level Verbs (read/grep/find/ls/refs/diff/sh/batch)

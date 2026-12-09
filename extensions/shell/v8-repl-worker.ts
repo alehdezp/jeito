@@ -4980,6 +4980,50 @@ export class V8ReplEngine {
     globals.sessions = makeNamespaceProxy("sessions");
     globals.intent = makeNamespaceProxy("intent");
     globals.council = globals.intent;
+    const teamBaseProxy = makeNamespaceProxy("team");
+    globals.team = new Proxy(teamBaseProxy, {
+      get(t, prop, recv) {
+        if (prop === "assign") {
+          return async (opts: Record<string, unknown> = {}) => {
+            const plan: any = await invokeHostTool("team.prepareAssignment", [opts]);
+            if (!plan || plan.ok === false) return plan;
+            const toolsObj: any = globals.tools;
+            if (plan.mode === "send_persistent" && typeof toolsObj?.subagent_send === "function") {
+              const dispatched = await toolsObj.subagent_send({
+                name: plan.name,
+                message: plan.message,
+                ...(Array.isArray(opts.attach) ? { attach: opts.attach } : {}),
+              });
+              return { ...plan, dispatched };
+            }
+            if (plan.mode === "resume_session" && plan.sessionPath && typeof toolsObj?.subagent_resume === "function") {
+              const dispatched = await toolsObj.subagent_resume({
+                sessionPath: plan.sessionPath,
+                name: plan.name,
+                message: plan.message,
+                ...(Array.isArray(opts.attach) ? { attach: opts.attach } : {}),
+              });
+              return { ...plan, dispatched };
+            }
+            if (typeof toolsObj?.subagent === "function") {
+              const dispatched = await toolsObj.subagent({
+                name: plan.name,
+                zone: plan.zone,
+                task: plan.task,
+                ...(opts.model ? { model: opts.model } : {}),
+                ...(opts.thinking ? { thinking: opts.thinking } : {}),
+                ...(opts.tools ? { tools: opts.tools } : {}),
+                ...(opts.delivery ? { delivery: opts.delivery } : {}),
+                ...(Array.isArray(opts.attach) ? { attach: opts.attach } : {}),
+              });
+              return { ...plan, dispatched };
+            }
+            return plan;
+          };
+        }
+        return Reflect.get(t, prop, recv);
+      },
+    });
     globals.graph = makeNamespaceProxy("graph");
     globals.code = makeNamespaceProxy("code");
     globals.docs = makeNamespaceProxy("docs");

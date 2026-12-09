@@ -53,7 +53,13 @@ import {
   SUBAGENT_AUTO_FOLD_CHARS,
 } from "./codemode-evidence.ts";
 import { formatWorkspaceLibsHint } from "./codemode-ws-libs.ts";
-import { extractSessionIntentSpine } from "./codemode-council.ts";
+import {
+  buildResumeDeltaForSession,
+  buildSubagentRecencyFirewall,
+  extractSessionIntentSpine,
+  recordSpecialistCompletion,
+  sanitizeSubagentBodyAgainstDelimiterSpoofing,
+} from "./codemode-council.ts";
 import {
   detectWorkspaceStackSync,
   refreshCodemodeDescriptionForStack,
@@ -1184,6 +1190,15 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           : undefined;
         if ("delivery" in targetObj) delete targetObj.delivery;
         if ("attach" in targetObj) delete targetObj.attach;
+        const typedZone = typeof targetObj.zone === "string" ? targetObj.zone.trim() : undefined;
+        if ("zone" in targetObj) delete targetObj.zone;
+        if (typedZone && agentName) {
+          try {
+            const kv = getSharedCodemodeStore(ctx);
+            const zoneMap = (kv.get("__jeito_agent_zone_map_v1__") as Record<string, string> | undefined) ?? {};
+            kv.set("__jeito_agent_zone_map_v1__", { ...zoneMap, [agentName]: typedZone });
+          } catch {}
+        }
         if (typedDelivery === "ping") {
           markUsedPingOrPipe(targetObj);
           markUsedPingOrPipe(input);
@@ -1256,6 +1271,23 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           }
           // Automatic "Intent, Not Plan" inheritance for standalone subagents (unless fork:true, noIntent:true, or blind/goldfish/cold/breaker examiner):
           const isSpawnCall = targetTool === "subagent" || targetTool === "mcp__t3-code__delegate_task";
+          const isResumeOrSendCall = targetTool === "subagent_resume" || targetTool === "subagent_send";
+          if (isResumeOrSendCall && !targetObj[field].includes("[External Workspace Delta Since Your Last Turn")) {
+            try {
+              const kv = getSharedCodemodeStore(ctx);
+              const deltaText = buildResumeDeltaForSession(
+                {
+                  name: agentName,
+                  sessionPath: typeof targetObj.sessionPath === "string" ? targetObj.sessionPath : undefined,
+                  cwd: ctx?.cwd,
+                },
+                kv,
+              );
+              if (deltaText) {
+                targetObj[field] = `${deltaText}\n\n${targetObj[field]}`;
+              }
+            } catch {}
+          }
           const isBlindRole = /\b(?:blind|goldfish|cold|breaker)\b/i.test(`${agentName ?? ""} ${String(targetObj.agent ?? "")}`);
           if ("noIntent" in targetObj) {
             const skip = targetObj.noIntent === true;
@@ -2091,25 +2123,46 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
       }
       const shouldAutoFold = fullReportText.length > SUBAGENT_AUTO_FOLD_CHARS || rawText.length > SUBAGENT_AUTO_FOLD_CHARS;
       const reportBytes = Buffer.byteLength(fullReportText, "utf8");
+      let recencyFirewall = "";
+      try {
+        const kv = getSharedCodemodeStore(ctx);
+        const zoneMap = (kv.get("__jeito_agent_zone_map_v1__") as Record<string, string> | undefined) ?? {};
+        recordSpecialistCompletion(
+          {
+            name: agentName,
+            zone: zoneMap[agentName],
+            sessionFile,
+            persistent: rawText.startsWith("Persistent specialist "),
+            frameHandle: meta.slug ? `sa:${meta.slug}` : meta.canonicalId,
+            isError: Boolean(details.isError || details.status === "failed"),
+            cwd: ctx?.cwd,
+          },
+          kv,
+        );
+        recencyFirewall = buildSubagentRecencyFirewall(agentName, ctx, kv);
+      } catch {}
+      const safeFullReportText = sanitizeSubagentBodyAgainstDelimiterSpoofing(fullReportText);
+      const safeRawText = sanitizeSubagentBodyAgainstDelimiterSpoofing(rawText);
       const nonFoldedFooter = formatHostReceiptFooter(receipt, meta, {
         abbreviated,
-        reportText: fullReportText,
+        reportText: safeFullReportText,
         reportBytes,
       });
+      const footerWithFirewall = recencyFirewall ? `${nonFoldedFooter}\n\n${recencyFirewall}` : nonFoldedFooter;
       const finalBodyText = shouldAutoFold
-        ? formatFoldedSubagentEnvelope({
+        ? `${formatFoldedSubagentEnvelope({
             agentName,
-            fullReportText,
+            fullReportText: safeFullReportText,
             meta,
             receipt,
             abbreviated,
-          })
-        : `${rawText}\n\n${nonFoldedFooter}`;
+          })}${recencyFirewall ? `\n\n${recencyFirewall}` : ""}`
+        : `${safeRawText}\n\n${footerWithFirewall}`;
       const updatedContent = isStringContent
         ? finalBodyText
         : shouldAutoFold
           ? [{ type: "text", text: finalBodyText }]
-          : [...(Array.isArray(msg.content) ? msg.content : []), { type: "text", text: `\n\n${nonFoldedFooter}` }];
+          : [...(Array.isArray(msg.content) ? msg.content : []), { type: "text", text: `\n\n${footerWithFirewall}` }];
       const updatedMessage = {
         ...msg,
         content: updatedContent,
