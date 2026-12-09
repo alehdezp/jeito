@@ -1273,7 +1273,19 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
               const kv = getSharedCodemodeStore(ctx);
               const spine = extractSessionIntentSpine(ctx, 8, kv);
               if ((spine.totalHumanPrompts ?? spine.count) > 0 && spine.capsule) {
-                targetObj[field] = `${spine.capsule}\n\n${targetObj[field]}`;
+                const childThinking = String(targetObj.thinking ?? "").trim().toLowerCase();
+                const isMechanicalLookup = childThinking === "low" || childThinking === "minimal" || childThinking === "off";
+                const honestyContract = isMechanicalLookup
+                  ? ""
+                  : [
+                      "",
+                      "[Helper Honesty Contract — Do NOT silently prune bold options to look neat]",
+                      "End your report with `### Honest Counter-Check` (3 concise bullets):",
+                      "1. **Boldest alternative considered / almost cut:** what it was and the specific mechanic that held it back.",
+                      "2. **Unverified assumption:** what you did NOT verify in real bytes or runtime.",
+                      "3. **Break-case that flips this call:** the concrete condition where your recommended path fails.",
+                    ].join("\n");
+                targetObj[field] = `${spine.capsule}${honestyContract}\n\n${targetObj[field]}`;
               }
             } catch {}
           }

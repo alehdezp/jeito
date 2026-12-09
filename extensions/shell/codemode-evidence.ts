@@ -5441,6 +5441,7 @@ export function formatHostReceiptFooter(
   if (warningBanner) {
     lines.push(warningBanner);
   }
+  lines.push("[Helper claim — NOT founder authority: verify raw claims or challenge weak 'why' before adopting]");
   if (opts.missingDoubtsNote) {
     lines.push("⚠ Note: no explicit Doubts/Fragile-Seams section in report");
   }
@@ -5453,7 +5454,7 @@ export function formatHostReceiptFooter(
 export const SUBAGENT_AUTO_FOLD_CHARS = 3500;
 const MD_HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
 const MD_TABLE_SEP_RE = /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/;
-const DOUBTS_OR_SEAMS_RE = /\b(?:self[- ]honest|self[- ]eval(?:uation)?|open\s+doubts?|what\s+i\s+did(?:n't|\s+not)\s+do|doubts?|fragile\s+seams?|risks?|caveats?|limitations?|unresolved|rejected\s+shortcuts?|trade-?offs?|weaknesses?|edge[- ]cases?|uncertaint(?:y|ies)|self[- ]retrospect)\b/i;
+const DOUBTS_OR_SEAMS_RE = /\b(?:honest\s+counter[- ]check|almost\s+cut|discarded\s+(?:rivals?|options?|paths?)|self[- ]honest|self[- ]eval(?:uation)?|open\s+doubts?|what\s+i\s+did(?:n't|\s+not)\s+do|doubts?|fragile\s+seams?|risks?|caveats?|limitations?|unresolved|rejected\s+shortcuts?|trade-?offs?|weaknesses?|edge[- ]cases?|uncertaint(?:y|ies)|self[- ]retrospect)\b/i;
 
 /** Detect whether a subagent report includes an explicit self-critique / doubts section. */
 export function hasExplicitSelfEvalOrDoubts(markdown: string): boolean {
@@ -5649,14 +5650,18 @@ export function extractSubagentBrief(
 
   // Otherwise: intact Lead Summary + optional Recommendation/Doubts tail without slicing tables
   const lead = tableSafeSlice(raw, Math.min(maxLines, 22), index.tables, 0);
-  const recSec = index.sections.find((s) =>
-    /\b(?:recommendation|verdict|conclusion|next\s+step|open\s+doubts?|fragile\s+seams?)\b/i.test(s.heading)
+  const honestySec = [...index.sections].reverse().find((s) =>
+    /\b(?:honest\s+counter[- ]check|almost\s+cut|discarded|open\s+doubts?|fragile\s+seams?)\b/i.test(s.heading)
+    && s.startLine > 22,
+  );
+  const recSec = honestySec ?? index.sections.find((s) =>
+    /\b(?:recommendation|verdict|conclusion|next\s+step)\b/i.test(s.heading)
     && s.startLine > 22,
   );
   if (recSec) {
     const allLines = splitLogicalLines(raw);
     const recChunk = allLines.slice(recSec.startLine - 1, recSec.endLine).join("\n");
-    const remBudget = Math.max(6, maxLines - lead.split(/\r?\n/).length - 1);
+    const remBudget = Math.max(10, maxLines - lead.split(/\r?\n/).length - 1);
     const recSafe = tableSafeSlice(recChunk, remBudget, recSec.tables, recSec.startLine - 1);
     if (recSafe) {
       return { briefText: `${lead}\n\n${recSafe}`, fromBriefTag: false };

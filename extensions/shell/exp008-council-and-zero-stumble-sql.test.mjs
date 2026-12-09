@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCodemodeAdapter, installScratchCellBridge } from "./codemode-adapter.ts";
-import { getEvidenceStore } from "./codemode-evidence.ts";
+import { extractSubagentBrief, formatHostReceiptFooter, getEvidenceStore } from "./codemode-evidence.ts";
 import { ShellSession } from "./shell-session.ts";
 
 test("1. Zero-stumble SQL & data handles expose .columns / .schema and suggest closest column on Wall-01 style miss", () => {
@@ -268,4 +268,38 @@ test("5. codemode records nested sub-calls individually in FrameStore and saves 
   assert.equal(patched.ok, true, patched.error);
   assert.equal(patched.id, "sh-2");
   assert.match(patched.code, /alpha=patched_world/);
+});
+
+test("6. Auto-folded >3.5 KB subagent reports pull Honest Counter-Check above the fold and stamp [Helper claim — NOT founder authority]", () => {
+  const longMiddle = "Detailed analysis paragraph exploring module interactions. ".repeat(110);
+  const report = [
+    "# Subsystem Architecture Findings",
+    "- Main takeaway: event-sourced SQLite log simplifies offline replay.",
+    "",
+    "## Deep Walkthrough",
+    longMiddle,
+    "",
+    "### Honest Counter-Check",
+    "1. **Boldest alternative considered / almost cut:** Zero-DB append-only binary WAL — held back by ad-hoc SQL reporting needs.",
+    "2. **Unverified assumption:** Did not benchmark >100k events on older SATA disks.",
+    "3. **Break-case that flips this call:** Multi-writer NFS mounts where SQLite WAL locking corrupts.",
+  ].join("\n");
+
+  const extracted = extractSubagentBrief(report, "sa:arch-explorer", { maxLines: 30 });
+  assert.match(extracted.briefText, /Honest Counter-Check/);
+  assert.match(extracted.briefText, /Boldest alternative considered/);
+  assert.match(extracted.briefText, /Break-case that flips this call/);
+
+  const footer = formatHostReceiptFooter(
+    {
+      status: "verified",
+      mutatedFiles: [],
+      toolErrors: 0,
+      nonZeroBashExits: [],
+      testsObserved: { passed: 0, failed: 0, lastExitCode: null },
+    },
+    { canonicalId: "sa:arch-explorer#1", slug: "arch-explorer", kind: "subagent", trust: "subagent", bytes: report.length, createdAt: "" },
+    { reportText: report },
+  );
+  assert.match(footer, /\[Helper claim — NOT founder authority/);
 });

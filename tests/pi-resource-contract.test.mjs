@@ -121,6 +121,7 @@ test("current aggregate and standalone manifests expose every owned skill", asyn
     const aggregate = await resolveResources(SUITE_ROOT, consumer);
     const expectedAggregateSkills = [
       join(SUITE_ROOT, "skills", "architecture-deepen", "SKILL.md"),
+      join(SUITE_ROOT, "skills", "clarify", "SKILL.md"),
       join(SUITE_ROOT, "skills", "continue-session-in-worktree", "SKILL.md"),
       join(SUITE_ROOT, "skills", "founder-gtm", "SKILL.md"),
       join(SUITE_ROOT, "skills", "jeito-setup", "SKILL.md"),

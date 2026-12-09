@@ -43,6 +43,7 @@
       "./extensions/idle-hibernate/index.ts"
     ],
     "skills": [
+      "./skills/clarify",
       "./skills/jeito-setup",
       "./skills/jeito-upstream-sync",
       "./skills/port-session-to-t3",
