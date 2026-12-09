@@ -587,7 +587,7 @@ test("9. EXP-033: codemode transparent tooltap gateway fallback, ALL_TOOLS/searc
       },
       async executeTool(name, args) {
         if (name === "pi_docs" || name === "mcp__openseo__get_serp_results") {
-          return { isError: true, result: { isError: true, content: [{ type: "text", text: `Tool ${name} not found` }] } };
+          throw new Error(`Tool ${name} not found`);
         }
         if (name === "tools") {
           gatewayCalls.push(args);

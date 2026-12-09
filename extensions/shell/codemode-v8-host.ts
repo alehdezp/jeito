@@ -709,8 +709,20 @@ export function createV8ReplHostToolHandler(opts: {
         return { ok: false, error: `Host tool '${tool}' unavailable (ctx.executeTool missing)` };
       }
       if (callKey) capabilityLedger?.record(callKey, tool);
-      const outcome = await execCtx.executeTool(tool, args ?? {}, { signal });
-      const isError = Boolean(outcome?.isError || outcome?.result?.isError);
+      let outcome: any;
+      let thrownNotFound = false;
+      try {
+        outcome = await execCtx.executeTool(tool, args ?? {}, { signal });
+      } catch (execErr) {
+        const errMsg = execErr instanceof Error ? execErr.message : String(execErr);
+        if (/^\s*Tool\s+\S+\s+not\s+found\b/i.test(errMsg)) {
+          thrownNotFound = true;
+          outcome = { isError: true, result: { isError: true, content: [{ type: "text", text: errMsg }] } };
+        } else {
+          throw execErr;
+        }
+      }
+      const isError = thrownNotFound || Boolean(outcome?.isError || outcome?.result?.isError);
       const text = Array.isArray(outcome?.result?.content)
         ? outcome.result.content
             .filter((b: any) => b?.type === "text" && typeof b.text === "string")
@@ -725,7 +737,7 @@ export function createV8ReplHostToolHandler(opts: {
         isError
         && tool !== "tools"
         && tool !== "__jeito_rt"
-        && /^\s*Tool\s+\S+\s+not\s+found\s*$/i.test(text)
+        && (thrownNotFound || /^\s*Tool\s+\S+\s+not\s+found\b/i.test(text))
       ) {
         const gwOutcome = await execCtx.executeTool(
           "tools",
