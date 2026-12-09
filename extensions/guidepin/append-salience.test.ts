@@ -1731,4 +1731,16 @@ test("EXP-034: model-profiled cognitive counter-steering rewrites turn completio
 
   // 5. Mechanical bugfix on Neon remains 100% silent (0 overhead on clear execution)
   assert.equal(detectStrategicIgnition("Fix the off-by-one bug in src/router.ts line 18", { modelId: "gemini-4-neon" }), undefined);
+  assert.equal(detectStrategicIgnition("Let's go — collapse those three sync wrapper files on main right now and run the tests.", { modelId: "gemini-4-neon" }), undefined);
+
+  // 6. Real voice-dictated open customer-understanding, felt-UX, and root-debloating inquiries fire Neon Deep-Inquiry
+  for (const openVoice of [
+    "No agent has been properly able to understand really what a customer means — what are the two phrases that convince every group?",
+    "Right now inside a trip when 4 friends drop places, the screen feels dead. How should this feel and work so people actually love opening it?",
+    "Our sync and state layer has grown super bloated and tangled and agents keep adding wrappers — tell me how we should simplify it from the root.",
+  ]) {
+    const m = detectStrategicIgnition(openVoice, { modelId: "gemini-4-neon" });
+    assert.ok(m, `Expected Neon Deep-Inquiry on open voice prompt: ${openVoice}`);
+    assert.equal(m.kind, "wicked_inquiry");
+  }
 });

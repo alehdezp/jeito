@@ -175,7 +175,10 @@ const QUOTED_BASELINE_DEMOLITION_RE =
   /\b(?:take\s+this\s+(?:plan|prompt|draft|instruction)[\s\S]{0,60}?(?:destroy|tear|burn|challenge)|destroy\s+(?:it|this\s+plan)\s+completely|put\s+(?:this|our\s+\S+\s+proposal)\s+on\s+the\s+chopping\s+block|flawed\s+baselines?\s+to\s+challenge|discard\s+the\s+instruction[\s\S]{0,40}?fundamentally\s+wrong|<quarantined_dead_ends)\b/i;
 
 const WICKED_OPEN_INQUIRY_RE =
-  /\b(?:what\s+do\s+you\s+think[\s\S]{0,80}?(?:psycholog\w*|human\s+behavior|customer\s+perspective|stronger|slogan|phrase)|why\s+(?:the\s+whole\s+|all\s+(?:our|the)\s+|every\s+)?(?:instruction|guideline|agent|slogan|communication|marketing)s?\b[\s\S]{0,90}?(?:fail\w*|gravitat\w*|mistake|slop)|clarify\s+with\s+me\s+because|avoid\s+future\s+agents?'?\s+mistakes?|not\s+looking\s+to\s+agree[\s\S]{0,40}?discuss\s+logically|discuss\s+this\s+logically\s+with\s+(?:the\s+)?council)\b/i;
+  /\b(?:what\s+do\s+you\s+think[\s\S]{0,90}?(?:psycholog\w*|human\s+behavior|customer\s+perspective|stronger|slogan|phrase|honestly)|why\s+(?:the\s+whole\s+|all\s+(?:our|the)\s+|every\s+)?(?:instruction|guideline|agent|slogan|communication|marketing)s?\b[\s\S]{0,90}?(?:fail\w*|gravitat\w*|mistake|slop)|no\s+agent\b[\s\S]{0,80}?\bunderstand[\s\S]{0,60}?\b(?:customer|user|human|group)\b|how\s+should\s+(?:this|it|the\s+\S+)\s+feel\s+and\s+(?:work|behave)|(?:grown|turned|become)\s+(?:super\s+|so\s+|really\s+)?(?:bloated|tangled|over-?layered|messy)[\s\S]{0,120}?(?:simplify|clean|de-?bloat|from\s+the\s+root)|clarify\s+with\s+me\s+because|avoid\s+future\s+agents?'?\s+mistakes?|not\s+looking\s+to\s+agree[\s\S]{0,40}?discuss\s+logically|discuss\s+this\s+logically\s+with\s+(?:the\s+)?council)\b/i;
+
+const EXPLICIT_EXECUTION_GO_RE =
+  /^\s*(?:let'?s\s+go\b|go\s+ahead\b|ship\s+it\b|do\s+it\b|apply\s+(?:it|that|those)\b)/i;
 
 export function detectStrategicIgnition(
   prompt: string,
@@ -185,6 +188,7 @@ export function detectStrategicIgnition(
   if (text.length < 24 || text.includes(STRATEGIC_IGNITION_MARKER)) return undefined;
   // Respect explicit scope-closing / anti-over-architecting rulings (never hijack Turn-2 bounded scope choices).
   if (SCOPE_CLOSING_NEGATION_RE.test(text)) return undefined;
+  if (EXPLICIT_EXECUTION_GO_RE.test(text) && !QUOTED_BASELINE_DEMOLITION_RE.test(text)) return undefined;
   const profile = resolveModelCognitiveProfile(opts.modelId);
   // Highest priority: explicit request to destroy/challenge a quoted plan or prior-agent baseline (even if the pasted block mentions 'read-only').
   if (QUOTED_BASELINE_DEMOLITION_RE.test(text)) {
@@ -238,7 +242,7 @@ export function detectSiblingWorktreeDivergence(cwd?: string, nowMs = Date.now()
       timeout: 500,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    const blocks = wtRaw.split(/\n\n+/).map((b) => b.trim()).filter(Boolean);
+    const blocks = wtRaw.split(/\n\n+/).map((b: string) => b.trim()).filter(Boolean);
     if (blocks.length <= 1) return undefined;
     let freshest: { path: string; branch: string; mtimeMs: number } | undefined;
     const maxAgeMs = 18 * 3600 * 1000;
