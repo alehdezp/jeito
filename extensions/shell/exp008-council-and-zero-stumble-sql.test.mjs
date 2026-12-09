@@ -527,7 +527,116 @@ test("EXP-020: head-to-head council collision, loud cross-family fallback, hash-
     assert.match(egoWrapper, /isTransientScrollableBarOverlap/);
     assert.match(egoWrapper, /unreachableAtMaxScroll/);
     assert.match(egoWrapper, /EventSource\/SSE or WebSocket streams/);
+    assert.match(egoWrapper, /if \(prop === "url"\)/);
+    assert.match(egoWrapper, /if \(prop === "goBack" \|\| prop === "goForward" \|\| prop === "reload"\)/);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("9. EXP-033: codemode transparent tooltap gateway fallback, ALL_TOOLS/searchTools/describeTool/describeNamespace, positional council.collide cross-family persistence, and T3 wake filtering", async () => {
+  const { createCodemodeAdapter, registerShellBridgeOps } = await import("./codemode-adapter.ts");
+  const dir = mkdtempSync(join(tmpdir(), "jeito-exp033-"));
+  try {
+    const gatewayCalls = [];
+    const registeredCatalog = [
+      { name: "read", description: "Read files" },
+      { name: "pi_docs", description: "List Pi README and docs" },
+      { name: "mcp__openseo__get_serp_results", description: "Fetch live SERP rankings for SEO keyword", parameters: { type: "object" } },
+      { name: "mcp__t3-code__delegate_task", description: "Spawn T3 subagent" },
+    ];
+    const session = new ShellSession({}, { root: dir });
+    registerShellBridgeOps({ session, getRegisteredTools: () => registeredCatalog });
+    const fakeNative = {
+      name: "codemode",
+      description: "codemode",
+      parameters: { type: "object", properties: { code: { type: "string" } } },
+      execute: async () => ({ content: [{ type: "text", text: "unused" }] }),
+    };
+    const adapter = createCodemodeAdapter(fakeNative, session, {
+      sessionKey: `exp033-key-${Date.now()}`,
+      defaultInterpreter: "v8",
+      getRegisteredTools: () => registeredCatalog,
+      getActiveTools: () => ["read", "tools", "codemode"],
+    });
+    const seenModels = [];
+    const ctx = {
+      cwd: dir,
+      sessionManager: {
+        getSessionId: () => "exp033-sess",
+        getEntries: () => [
+          { type: "message", message: { role: "user", content: "Solve human travel communication cleanly" } },
+          { type: "message", message: { role: "user", content: "Delegated task node:delegated-task:abc (Council-Lead-Opus) [completed]:\nSynthetic child output" } },
+        ],
+        getBranch: () => [
+          { type: "message", message: { role: "user", content: "Solve human travel communication cleanly" } },
+          { type: "message", message: { role: "user", content: "Delegated task node:delegated-task:abc (Council-Lead-Opus) [completed]:\nSynthetic child output" } },
+        ],
+      },
+      model: { id: "gemini-4-neon", provider: "antigravity" },
+      modelRegistry: {
+        find: (prov, id) => ({ provider: prov, id }),
+        getAvailable: () => [{ provider: "antigravity", id: "claude-opus-5-5" }],
+        streamSimple(model, _req) {
+          seenModels.push(`${model.provider}/${model.id}`);
+          return (async function* () {
+            yield { type: "text_delta", delta: `reply-from-${model.id}` };
+            yield { type: "done", message: { content: [{ type: "text", text: `reply-from-${model.id}` }] } };
+          })();
+        },
+      },
+      async executeTool(name, args) {
+        if (name === "pi_docs" || name === "mcp__openseo__get_serp_results") {
+          return { isError: true, result: { isError: true, content: [{ type: "text", text: `Tool ${name} not found` }] } };
+        }
+        if (name === "tools") {
+          gatewayCalls.push(args);
+          return {
+            isError: false,
+            result: {
+              isError: false,
+              structuredContent: { ok: true, viaGateway: args.request, echoed: args.arguments },
+              content: [{ type: "text", text: JSON.stringify({ ok: true, viaGateway: args.request }) }],
+            },
+          };
+        }
+        return { isError: false, result: { content: [{ type: "text", text: "ok" }] } };
+      },
+    };
+
+    const res = await adapter.execute(
+      "tc-exp033",
+      {
+        code: [
+          "const allCount = ALL_TOOLS.length;",
+          "const seoHits = await searchTools('serp keyword', { namespace: 'openseo' });",
+          "const desc = await describeTool('mcp__openseo__get_serp_results');",
+          "const nsInfo = await describeNamespace('openseo');",
+          "const deferredRes = await tools.pi_docs({ topic: 'extensions' });",
+          "const w1 = await council.spar('How do we break premature closure?', { myHypothesis: 'Thesis: rewrite exploratory turn completion criteria so proposing an N-step blueprint fails inquiry turns while keeping normal coding fast and direct.', crossFamily: true });",
+          "const w2 = await council.collide(w1.id, 'Attack the failure boundary directly', { depth: 'deep' });",
+          "const spine = await intent.spine();",
+          "return { allCount, seoHits, hasParams: Boolean(desc?.parameters), nsCount: nsInfo?.count, deferredRes, w1Model: w1.peerBModelUsed, w2Ok: w2.ok, spinePrompts: spine.count };",
+        ].join("\n"),
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const txt = res.content.map((c) => c.text || "").join("\n");
+    assert.equal(res.isError, false, `Expected clean execution, got: ${txt}`);
+    assert.equal(gatewayCalls.length, 1, "Deferred tool must transparently route through tooltap gateway once");
+    assert.equal(gatewayCalls[0].request, "pi_docs");
+    assert.deepEqual(gatewayCalls[0].arguments, { topic: "extensions" });
+    assert.match(txt, /"allCount": 4/);
+    assert.match(txt, /"mcp__openseo__get_serp_results"/);
+    assert.match(txt, /"nsCount": 1/);
+    assert.match(txt, /"viaGateway": "pi_docs"/);
+    assert.match(txt, /"spinePrompts": 1/, "T3 Delegated task [completed] wakeup must NOT pollute human intent spine");
+    // Wave 1: Neon + Opus; Wave 2 collide: Neon + Opus (must NOT drop Opus back to Neon!)
+    assert.equal(seenModels.filter((m) => m.includes("claude-opus-5-5")).length, 2, `Expected Opus on both Wave 1 and Wave 2 collide, got ${JSON.stringify(seenModels)}`);
+  } finally {
+    try { session?.dispose(); } catch {}
     rmSync(dir, { recursive: true, force: true });
   }
 });

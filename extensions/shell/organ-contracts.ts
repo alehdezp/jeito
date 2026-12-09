@@ -760,13 +760,25 @@ export const ORGAN_CONTRACTS = {
   },
   "intent.poke": {
     mutates: false,
-    normalize: ([a0, a1]) => {
+    normalize: ([a0, a1, a2]) => {
       const obj0 = asObj(a0);
       if (obj0) return { payload: obj0 };
-      if (typeof a0 === "string" && typeof a1 === "string") return { payload: { id: a0, challenge: a1 } };
+      if (typeof a0 === "string" && typeof a1 === "string") return { payload: { id: a0, challenge: a1, ...(asObj(a2) ?? {}) } };
+      if (typeof a0 === "string" && asObj(a1)) return { payload: { challenge: a0, ...(asObj(a1) ?? {}) } };
       return { payload: { challenge: String(a0 ?? "") } };
     },
   },
+  "intent.collide": {
+    mutates: false,
+    normalize: ([a0, a1, a2]) => {
+      const obj0 = asObj(a0);
+      if (obj0) return { payload: obj0 };
+      if (typeof a0 === "string" && typeof a1 === "string") return { payload: { id: a0, challenge: a1, ...(asObj(a2) ?? {}) } };
+      if (typeof a0 === "string" && asObj(a1)) return { payload: { challenge: a0, ...(asObj(a1) ?? {}) } };
+      return { payload: { challenge: String(a0 ?? "") } };
+    },
+  },
+
   "intent.spine": { mutates: false, positional: [] },
   "intent.current": { mutates: false, positional: [] },
   "intent.pin": {

@@ -309,12 +309,90 @@ export function createV8ReplHostToolHandler(opts: {
   lspCollector?: SubCallLspCollector;
   verifyCollector?: SubCallVerifyCollector;
   callKey?: string;
+  getRegisteredTools?: () => unknown;
 }): V8ReplHostToolHandler {
   const { execCtx, cwd, signal, resolveBridgeOp, libStore, evidenceStore, session, capabilityLedger, lspCollector, verifyCollector, callKey } = opts;
+  const listRegisteredCatalog = (): Array<{ name: string; description: string; namespace?: string; parameters?: unknown }> => {
+    const rawList = typeof opts.getRegisteredTools === "function" ? opts.getRegisteredTools() : undefined;
+    if (!Array.isArray(rawList)) return [];
+    const out: Array<{ name: string; description: string; namespace?: string; parameters?: unknown }> = [];
+    for (const item of rawList) {
+      if (!item) continue;
+      if (typeof item === "string") {
+        if (item !== "__jeito_rt") out.push({ name: item, description: "" });
+        continue;
+      }
+      if (typeof item === "object" && typeof (item as any).name === "string") {
+        const n = String((item as any).name);
+        if (!n || n === "__jeito_rt") continue;
+        const nsRaw = (item as any).namespace;
+        const ns = typeof nsRaw === "string"
+          ? nsRaw
+          : (nsRaw && typeof nsRaw === "object" && typeof nsRaw.name === "string"
+              ? String(nsRaw.name)
+              : (n.startsWith("mcp__") ? n.split("__")[1] : undefined));
+        out.push({
+          name: n,
+          description: typeof (item as any).description === "string" ? (item as any).description : "",
+          ...(ns ? { namespace: ns } : {}),
+          ...((item as any).parameters !== undefined ? { parameters: (item as any).parameters } : {}),
+        });
+      }
+    }
+    return out;
+  };
   let liveRunSeq = 0;
 
   return async (tool: string, args: unknown) => {
     try {
+      if (tool === "tools.search" || tool === "tools.describe" || tool === "tools.describeNamespace") {
+        const payload = Array.isArray(args) ? (args[0] ?? {}) : (args ?? {});
+        const rec = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+        const catalog = listRegisteredCatalog();
+        if (tool === "tools.describe") {
+          const target = String(rec.name ?? "").trim();
+          const found = catalog.find((t) => t.name === target) ?? null;
+          return { ok: true, value: found };
+        }
+        if (tool === "tools.describeNamespace") {
+          const nsTarget = String(rec.name ?? "").trim().toLowerCase();
+          const matching = catalog.filter((t) => (t.namespace ?? "").toLowerCase() === nsTarget || t.name.toLowerCase().startsWith(`mcp__${nsTarget}__`));
+          return {
+            ok: true,
+            value: {
+              namespace: String(rec.name ?? ""),
+              count: matching.length,
+              tools: matching.map((t) => ({ name: t.name, description: t.description.split("\n")[0]?.slice(0, 200) ?? "" })),
+            },
+          };
+        }
+        const q = String(rec.query ?? "").trim().toLowerCase();
+        const nsFilter = typeof rec.namespace === "string" && rec.namespace.trim() ? rec.namespace.trim().toLowerCase() : "";
+        const lim = Math.max(1, Math.min(100, Math.floor(Number(rec.limit) || 20)));
+        const terms = q.split(/\s+/).filter(Boolean);
+        const scored = catalog
+          .filter((t) => !nsFilter || (t.namespace ?? "").toLowerCase() === nsFilter || t.name.toLowerCase().includes(nsFilter))
+          .map((t) => {
+            const hayName = t.name.toLowerCase();
+            const hayDesc = t.description.toLowerCase();
+            let score = terms.length === 0 ? 1 : 0;
+            for (const term of terms) {
+              if (hayName === term) score += 10;
+              else if (hayName.includes(term)) score += 5;
+              else if (hayDesc.includes(term)) score += 2;
+            }
+            return { t, score };
+          })
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score || a.t.name.localeCompare(b.t.name))
+          .slice(0, lim)
+          .map(({ t }) => ({
+            name: t.name,
+            ...(t.namespace ? { namespace: t.namespace } : {}),
+            description: t.description.split("\n")[0]?.slice(0, 220) ?? "",
+          }));
+        return { ok: true, value: scored };
+      }
       // Record V8 `sh()` command executions into FrameStore (`last:bash`)
       if (tool === "sh.recordFrame") {
         const rec = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
@@ -639,6 +717,54 @@ export function createV8ReplHostToolHandler(opts: {
             .map((b: any) => b.text)
             .join("\n")
         : "";
+      // Transparent tooltap gateway bridge: when a startup-deferred or MCP tool (e.g. `pi_docs`, `web_answer`,
+      // `subagents_list`, `mcp__openseo__*`, `mcp__t3-code__*`) is called inside `codemode` before top-level
+      // enablement, `ctx.executeTool(tool, ...)` returns `Tool <name> not found`. Route seamlessly through
+      // `tools({ request: tool, arguments })` so Call 1 succeeds with zero provider `tools[]` mutation.
+      if (
+        isError
+        && tool !== "tools"
+        && tool !== "__jeito_rt"
+        && /^\s*Tool\s+\S+\s+not\s+found\s*$/i.test(text)
+      ) {
+        const gwOutcome = await execCtx.executeTool(
+          "tools",
+          { request: tool, arguments: (args && typeof args === "object" && !Array.isArray(args)) ? args : {} },
+          { signal },
+        );
+        const gwText = Array.isArray(gwOutcome?.result?.content)
+          ? gwOutcome.result.content
+              .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+              .map((b: any) => b.text)
+              .join("\n")
+          : "";
+        const gwIsErr = Boolean(gwOutcome?.isError || gwOutcome?.result?.isError);
+        if (!gwIsErr || !/^\s*Tool\s+tools\s+not\s+found\s*$/i.test(gwText)) {
+          let gwVal: unknown = gwOutcome?.result?.structuredContent;
+          if (gwVal === undefined) {
+            const restoredGw = restoreStructuredToolPayload(tool, args, gwText, gwOutcome?.result?.details);
+            gwVal = restoredGw.ok ? restoredGw.value : gwText;
+          }
+          if (gwIsErr) {
+            return { ok: false, error: gwText || `Tool '${tool}' failed` };
+          }
+          const liveIdGw = `r_live_${++liveRunSeq}`;
+          return {
+            ok: true,
+            value: gwVal,
+            runId: liveIdGw,
+            latestRun: {
+              id: liveIdGw,
+              tool,
+              text: redactSecretsText(gwText || (typeof gwVal === "string" ? gwVal : "")).slice(0, 2000),
+              ...(gwVal && typeof gwVal === "object" ? { data: sanitizeForSerialization(gwVal) } : {}),
+              isError: false,
+              createdAt: new Date().toISOString(),
+            },
+            ...extractPathsFromToolArgs(tool, args),
+          };
+        }
+      }
       let val: unknown = outcome?.result?.structuredContent;
       if (val === undefined) {
         const restored = restoreStructuredToolPayload(tool, args, text, outcome?.result?.details);
@@ -917,6 +1043,18 @@ export function buildLiveSessionSnapshot(
   } catch {}
 
   const snapshotMaxRowId = evidenceStore?.getTurnBoundaryRowId();
+  const allToolsNames: string[] = [];
+  try {
+    const rawReg = typeof (ctx as any)?.__jeitoRegisteredTools === "function"
+      ? (ctx as any).__jeitoRegisteredTools()
+      : undefined;
+    if (Array.isArray(rawReg)) {
+      for (const t of rawReg) {
+        const n = typeof t === "string" ? t : (t && typeof t === "object" && typeof (t as any).name === "string" ? String((t as any).name) : "");
+        if (n && n !== "__jeito_rt") allToolsNames.push(n);
+      }
+    }
+  } catch {}
   return {
     sessionId,
     sessionDir,
@@ -924,12 +1062,14 @@ export function buildLiveSessionSnapshot(
     ...(parentFramesDbPath ? { parentFramesDbPath } : {}),
     ...(Object.keys(labRoots).length > 0 ? { labRoots } : {}),
     ...(typeof snapshotMaxRowId === "number" ? { snapshotMaxRowId } : {}),
+    ...(allToolsNames.length > 0 ? { allToolsNames } : {}),
     prompts,
     turns,
     runs,
     errors,
     human,
   };
+
 }
 
 export function formatV8ReplResult(

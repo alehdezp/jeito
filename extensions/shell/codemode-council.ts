@@ -8,7 +8,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 const AUTOMATED_WAKE_RE =
-  /^\s*(?:\/steer\b|steer:|Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)|Persistent specialist\s+"[^"]+"\s+completed|\[Subagent\s+"[^"]+"\s+auto-folded|\[smart:|\[Zoom-Out Check\]|\[Alignment Check\]|\[completion-claim-gate\]|\[HARNESS-NOTE|\[UNRESOLVED FAILING TEST|\[2-strike-invert\]|Continue from where you left off\.)/i;
+  /^\s*(?:\/steer\b|steer:|Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)|Persistent specialist\s+"[^"]+"\s+completed|Delegated task\s+\S+.*\[(?:completed|failed|cancelled)\]|\[Subagent\s+"[^"]+"\s+auto-folded|\[smart:|\[Zoom-Out Check\]|\[Alignment Check\]|\[Neon Deep-Inquiry Frame|\[Quoted Baseline Quarantine\]|\[completion-claim-gate\]|\[HARNESS-NOTE|\[UNRESOLVED FAILING TEST|\[2-strike-invert\]|Continue from where you left off\.)/i;
 
 function stripAcpTags(raw: string): string {
   return raw.replace(/<acp\b[^>]*>m\d+<\/acp>\s*/gi, "").trim();
@@ -420,6 +420,7 @@ interface CouncilRoomState {
   context: string;
   intentSpineText: string;
   rounds: number;
+  requestedPeerModel?: string;
   inventorHistory: CouncilPeerTurn[];
   skepticHistory: CouncilPeerTurn[];
 }
@@ -439,8 +440,8 @@ const SKEPTIC_SYSTEM_PROMPT = [
   "You are Council Peer B (Hostile-Reality & Cross-Layer Breaker) inside an asymmetric 2-peer brainstorm room.",
   "You receive the lead mind's initial hypothesis/plan (`myHypothesis`). ANTI-DOMESTICATION: never apply conservative YAGNI vetoes or water down ambition into mushy compromises, and NEVER emit `%` scores — shatter `myHypothesis` strictly on CAUSAL MECHANICS and UNEXAMINED REALITY LAYERS.",
   "HARD RULES (<=220 words, zero flattery, zero `%` scores/grades, zero polite softening):",
-  "1. Expose Post-Hoc Archetype Rationalization & Precondition Mismatches: call out anywhere `myHypothesis` retrieved a generic 2024/2025 SaaS/stack/GTM template and dressed it in domain nouns without rejecting any textbook default, or borrowed external advice whose preconditions (scale, model era, unit economics, UX latency) mismatch this problem.",
-  "2. Walk 2-3 concrete ugly break sequences (`real-world condition + action -> broken outcome`), name the cheapest external oracle (live market pricing/complaints, unit-economics kill-cliff math, clickable UX spike, or runtime probe) that settles it, and flag any irreducible user choice locked prematurely.",
+  "1. Expose Post-Hoc Template Rationalization & Precondition Mismatches: call out anywhere `myHypothesis` retrieved a generic textbook template and dressed it in domain nouns without rejecting any obvious default, or borrowed external advice whose preconditions (scale, model era, constraints, UX feel) mismatch this problem.",
+  "2. Walk 2-3 concrete ugly break sequences (`real-world condition + action -> broken outcome`), name the cheapest external reality oracle (live user/SERP check, clickable UX state check, cold-reader test, or runtime probe) that settles it, and flag any irreducible user choice locked prematurely.",
   "3. Epistemic Quarantine: never assert unverified numbers or undocumented behaviors from memory as hard fact — end with 'Unverified assumptions to test:' listing any load-bearing factual claim the lead should verify.",
 ].join("\n");
 
@@ -640,23 +641,24 @@ export async function executeIntentSpar(
   let degradedReason = skepModelInfo.degradedReason;
   let skepModelUsed = skepModelInfo.modelLabel;
 
+  const waveTimeoutMs = reasoning === "high" ? 90_000 : 48_000;
   const runSkepWithQuotaFallback = async (): Promise<string> => {
     try {
-      return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 1, reasoning, 48_000, skepModelInfo.model);
+      return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 1, reasoning, waveTimeoutMs, skepModelInfo.model);
     } catch (err) {
       if (requestedCrossRef && skepModelInfo.model !== ctx?.model && ctx?.model) {
         degradedSameFamily = true;
         degradedReason = `cross-family model ${requestedCrossRef} errored/quota-exhausted (${err instanceof Error ? err.message : String(err)}) -> fell back to ${String(ctx.model.id ?? "default")}`;
         skepModelUsed = String(ctx.model.id ?? "default");
-        return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 1, reasoning, 48_000, ctx.model);
+        return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, skepHistory, signal, mockResponder, "skeptic", 1, reasoning, waveTimeoutMs, ctx.model);
       }
       throw err;
     }
   };
 
-  // Single Asymmetric Parallel Wave (~16-24s total, resilient if 1 peer hits provider jitter)
+  // Single Asymmetric Parallel Wave (~16-24s standard / up to 90s deep high-thinking wave)
   const [invSettled, skepSettled] = await Promise.allSettled([
-    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, invHistory, signal, mockResponder, "inventor", 1, reasoning),
+    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, invHistory, signal, mockResponder, "inventor", 1, reasoning, waveTimeoutMs),
     runSkepWithQuotaFallback(),
   ]);
   if (invSettled.status === "rejected" && skepSettled.status === "rejected") {
@@ -675,6 +677,7 @@ export async function executeIntentSpar(
     context: factualContext,
     intentSpineText: spine.text,
     rounds: 1,
+    ...(requestedCrossRef ? { requestedPeerModel: requestedCrossRef } : {}),
     inventorHistory: invHistory,
     skepticHistory: skepHistory,
   };
@@ -743,10 +746,29 @@ export async function executeIntentPoke(
   room.skepticHistory.push({ role: "user", text: skepCollisionPrompt });
 
   const pokeReasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "medium";
+  const pokeTimeoutMs = pokeReasoning === "high" ? 90_000 : 48_000;
+  const pokePeerRef = typeof obj.peerModel === "string" && obj.peerModel.trim()
+    ? obj.peerModel.trim()
+    : obj.crossFamily === true
+      ? "antigravity/claude-opus-5-5"
+      : room.requestedPeerModel;
+  if (pokePeerRef) room.requestedPeerModel = pokePeerRef;
+  const pokeSkepInfo = resolveCouncilModel(ctx, pokePeerRef);
+  const runPokeSkep = async (): Promise<string> => {
+    try {
+      return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, room.skepticHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning, pokeTimeoutMs, pokeSkepInfo.model);
+    } catch (err) {
+      if (pokePeerRef && pokeSkepInfo.model !== ctx?.model && ctx?.model) {
+        return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, room.skepticHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning, pokeTimeoutMs, ctx.model);
+      }
+      throw err;
+    }
+  };
   const [invPoke, skepPoke] = await Promise.allSettled([
-    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, room.inventorHistory, signal, mockResponder, "inventor", nextRound, pokeReasoning),
-    runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, room.skepticHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning),
+    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, room.inventorHistory, signal, mockResponder, "inventor", nextRound, pokeReasoning, pokeTimeoutMs),
+    runPokeSkep(),
   ]);
+
   if (invPoke.status === "rejected" && skepPoke.status === "rejected") {
     throw invPoke.reason;
   }

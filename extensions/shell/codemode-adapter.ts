@@ -7014,12 +7014,17 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           lspCollector: subCallLspCollector,
           verifyCollector: subCallVerifyCollector,
           callKey: rootId,
+          getRegisteredTools: options.getRegisteredTools,
         }));
         const codeToRun = typeof userCode === "string"
           ? userCode.replace(/^[ \t]*\/\/ @options:[^\r\n]*(?:\r?\n|$)/, "")
           : "";
         const excludedToolsNow = resolveExcludedTools(ctx);
-        const sessionSnapshot = buildLiveSessionSnapshot(ctx, evidenceStore, sharedStore.dir);
+        const ctxWithCatalog = ctx && typeof ctx === "object"
+          ? Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, { __jeitoRegisteredTools: options.getRegisteredTools })
+          : { __jeitoRegisteredTools: options.getRegisteredTools };
+        const sessionSnapshot = buildLiveSessionSnapshot(ctxWithCatalog, evidenceStore, sharedStore.dir);
+
         const evalRes = await repl.eval(codeToRun, {
           filename: cellId ? `${cellId}.ts` : "cell.ts",
           cwd: resolvedEffectiveCwd,

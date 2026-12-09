@@ -2453,14 +2453,15 @@ if (SOCK && TOKEN) {
       const p = typeof q === "string" ? { question: q, ...(opts && typeof opts === "object" ? opts : {}) } : (q && typeof q === "object" ? q : {});
       return await _rt("intent.spar", p);
     },
-    async poke(a, b) {
-      const p = a && typeof a === "object" ? a : (typeof a === "string" && typeof b === "string" ? { id: a, challenge: b } : { challenge: String(a ?? "") });
+    async poke(a, b, c) {
+      const p = a && typeof a === "object" ? a : (typeof a === "string" && typeof b === "string" ? { id: a, challenge: b, ...(c && typeof c === "object" ? c : {}) } : { challenge: String(a ?? ""), ...(b && typeof b === "object" ? b : {}) });
       return await _rt("intent.poke", p);
     },
-    async collide(a, b) {
-      const p = a && typeof a === "object" ? a : (typeof a === "string" && typeof b === "string" ? { id: a, challenge: b } : { challenge: String(a ?? "") });
+    async collide(a, b, c) {
+      const p = a && typeof a === "object" ? a : (typeof a === "string" && typeof b === "string" ? { id: a, challenge: b, ...(c && typeof c === "object" ? c : {}) } : { challenge: String(a ?? ""), ...(b && typeof b === "object" ? b : {}) });
       return await _rt("intent.collide", p);
     },
+
     async reaudit(o = {}) {
       const p = typeof o === "string" ? { builtSummary: o } : (o && typeof o === "object" ? o : {});
       return await _rt("intent.reaudit", p);

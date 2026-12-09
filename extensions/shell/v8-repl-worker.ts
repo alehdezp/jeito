@@ -3466,6 +3466,7 @@ export interface SessionSnapshotPayload {
   labRoots?: Record<string, string>;
   repoMutationEpoch?: number;
   snapshotMaxRowId?: number;
+  allToolsNames?: string[];
   prompts?: Array<Record<string, unknown>>;
   turns?: Array<Record<string, unknown>>;
   runs?: Array<Record<string, unknown>>;
@@ -4453,6 +4454,14 @@ export class V8ReplEngine {
         return !this.excludedTools.has(prop);
       },
     });
+    globals.ALL_TOOLS = [];
+    globals.searchTools = async (query: string, opts?: Record<string, unknown>) =>
+      invokeHostTool("tools.search", [{ query: String(query ?? ""), ...(opts && typeof opts === "object" ? opts : {}) }]);
+    globals.describeTool = async (name: string) =>
+      invokeHostTool("tools.describe", [{ name: String(name ?? "") }]);
+    globals.describeNamespace = async (name: string) =>
+      invokeHostTool("tools.describeNamespace", [{ name: String(name ?? "") }]);
+
     globals.ego = new Proxy({}, {
       get(t, prop) {
         const reserved = resolveReservedProxyProp(t, prop, "jeito.ego");
@@ -6695,6 +6704,8 @@ export class V8ReplEngine {
         }
       }
     }
+    this.mainGlobals.ALL_TOOLS = (this.currentSessionSnapshot.allToolsNames ?? []).filter((n) => !this.excludedTools.has(n));
+    this.baseGlobals.ALL_TOOLS = this.mainGlobals.ALL_TOOLS;
     this.currentCallData = frozenData;
     if (tempDataPath) {
       process.env.JEITO_DATA_PATH = tempDataPath;

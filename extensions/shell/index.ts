@@ -1287,7 +1287,11 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           }
           // Automatic "Intent, Not Plan" inheritance for standalone subagents (unless fork:true, noIntent:true, or blind/goldfish/cold/breaker examiner):
           const isSpawnCall = targetTool === "subagent" || targetTool === "mcp__t3-code__delegate_task";
-          const isResumeOrSendCall = targetTool === "subagent_resume" || targetTool === "subagent_send";
+          const isResumeOrSendCall =
+            targetTool === "subagent_resume"
+            || targetTool === "subagent_send"
+            || targetTool === "t3_thread_send"
+            || targetTool === "mcp__t3-code__t3_thread_send";
           if (isResumeOrSendCall && !targetObj[field].includes("[External Workspace Delta Since Your Last Turn")) {
             try {
               const kv = getSharedCodemodeStore(ctx);
@@ -1830,7 +1834,13 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           && typeof event?.details?.executedTool === "string"
           && event.details.executedTool.trim().length > 0;
         const executedTool = executedViaTools ? String(event.details.executedTool).trim() : "";
-        const isT3ViaTools = executedTool === "mcp__t3-code__delegate_task" || executedTool === "t3_thread_send" || executedTool === "mcp__t3-code__t3_thread_send";
+        const isT3ViaTools =
+          executedTool === "mcp__t3-code__delegate_task"
+          || executedTool === "t3_thread_send"
+          || executedTool === "mcp__t3-code__t3_thread_send"
+          || executedTool === "mcp__t3-code__task_status"
+          || executedTool === "task_status"
+          || executedTool === "mcp__t3-code__t3_thread_read";
         if (isT3ViaTools && joinedText.trim()) {
           const agentName = String(event?.details?.name ?? event?.details?.agent ?? toolsState?.agentName ?? callMeta?.agentName ?? "t3-delegate").trim() || "t3-delegate";
           const childReceipt = computeChildFramesHostReceipt(frames, {
