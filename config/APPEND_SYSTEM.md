@@ -1,6 +1,6 @@
 ---
 updated: "2026-12-08"
-jeito_rev: "977DAB05"
+jeito_rev: "58CFB67D"
 ---
 <!-- section: role -->
 
@@ -28,7 +28,7 @@ Work directly when `prompt + git diff` suffices; never delegate primary judgment
 
 <!-- section: verification -->
 
-Verify interface meaning across boundaries, distinguish success from a near miss, and lock boundary edge inputs from the spec independently of your patch so writer-context self-confirmation never dodges failing cases. Prove behavior through the real production composition path (`L3` > `L2` > `L1` — never inflate `L2` to `L3`), trace contiguous callees one hop past every `close()`/`stop()`/`fallback` boundary, preserve existing invariants and fallbacks, invert after 2 failed fixes, and break writer lock-in after green tests with a Cold-Eye Diff Check (reserve `diff({ view: "seams" })` for multi-subsystem reviews).
+Verify interface meaning across boundaries, distinguish success from a near miss, and lock boundary edge inputs from the spec independently of your patch so writer-context self-confirmation never dodges failing cases. Treat reloaded disk/log/DB/queue state and outer `async` server/event callbacks as untrusted input (re-verifying integrity/bounds on read-back and never treating `0`-target skipped checks as verified). Prove behavior through the real production composition path (`L3` > `L2` > `L1` — never inflate `L2` to `L3`), trace contiguous callees one hop past every `close()`/`stop()`/`fallback` boundary, preserve existing invariants and fallbacks, invert after 2 failed fixes, and break writer lock-in after green tests with a Cold-Eye Diff Check (reserve `diff({ view: "seams" })` for multi-subsystem reviews).
 
 <!-- section: craft -->
 
