@@ -474,7 +474,7 @@ const VERIFY_WARN_FALLBACK_RE = /\bWARN\b/;
 const VERIFY_FRAME_SEARCH_HINT = '[search full verify log: frames.search("last:edit", "error|FAIL|panicked")]';
 
 const PASSING_TEST_LINE_RE = /^\s*(?:✔\s+|ok\s+\d+\b|test\s+\S+\s+\.\.\.\s+ok\s*$|test_[A-Za-z0-9_]+\s+\([^)]+\)\s+\.\.\.\s+ok\s*$)/;
-const VERIFY_ANY_ANOMALY_RE = /(?:\b(?:WARN(?:ING)?|DEPRECATION|ERROR|TODO|PANIC(?:KED)?)\b|\bFAIL(?:ED|ING)?\b(?!\s*:?\s*0\b)|(?<!\b0\s)failed\b|✖)/i;
+const VERIFY_ANY_ANOMALY_RE = /(?:WARN(?:ING)?\b|DEPRECATION|(?:[A-Z][A-Za-z0-9_]*)?Error\b|\b(?:ERROR|TODO|PANIC(?:KED)?)\b|\bFAIL(?:ED|ING)?\b(?!\s*:?\s*0\b)|(?<!\b0\s)failed\b|✖)/i;
 
 function foldAllGreenPassingLines(output: string): string {
   if (VERIFY_ANY_ANOMALY_RE.test(output)) return output;

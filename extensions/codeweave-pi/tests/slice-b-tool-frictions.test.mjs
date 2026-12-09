@@ -743,6 +743,8 @@ test("3f. Cycle 5 lossless reuse: boundVerifyOutput folds >10 all-green passing 
   // Any warning keeps 100% of lines verbatim even when ok === true
   const withWarn = `${greenLines}\nWARNING: deprecated option used`;
   assert.equal(boundVerifyOutput(withWarn, true), withWarn);
+  const withCamelWarn = `${greenLines}\n(node:123) DeprecationWarning: old api`;
+  assert.equal(boundVerifyOutput(withCamelWarn, true), withCamelWarn);
 
   // Failures never elide passing lines via all-green folder
   const failedOut = `${greenLines}\n✖ broken_case failed`;
