@@ -1719,8 +1719,8 @@ test("EXP-034: model-profiled cognitive counter-steering rewrites turn completio
   assert.ok(neonMatch);
   assert.equal(neonMatch.kind, "wicked_inquiry");
   assert.equal(neonMatch.modelProfileId, "gemini-4-neon");
-  assert.match(neonMatch.cue, /DO NOT CLOSE INTO A SOLUTION BLUEPRINT/);
-  assert.match(neonMatch.cue, /Both Halves Now, Zero Flattery/);
+  assert.match(neonMatch.cue, /DO NOT CLOSE INTO A FIXED BLUEPRINT/);
+  assert.match(neonMatch.cue, /BOTH its valid human truth/);
 
   // 4. Quoted baseline demolition overrides pasted 'read-only until approved' boilerplate inside the quoted plan
   const destroyPrompt = "I need you to take this plan, destroy it completely!\n\n## Mission\nWork read-only until approved. Phase 1: research Binet & Field and spawn 3 Council seats.";
