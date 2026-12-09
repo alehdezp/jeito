@@ -319,3 +319,27 @@ test("[Zoom-Out Check] stays quiet on explicit fixed-interface specs & locked te
     assert.match(match.cue, /\[Zoom-Out Check\]/);
   }
 });
+
+test("EXP-030: Markdown and JSONL files mentioning pricing/cents/transactions never trigger [smart:high-risk-tests]", () => {
+  const bus = new SignalRingBuffer();
+  const arbiter = createHookArbiter();
+  const engine = createSmartRecommenderEngine();
+  bus.observeToolResult({
+    toolName: "write",
+    input: {
+      path: "docs/FOUNDER-OPERATING-GUIDE.md",
+      content: "Compute pricingCents = Math.round(amount * 100) and SQLite BEGIN IMMEDIATE transaction break-even.",
+    },
+    content: [{ type: "text", text: "Created docs/FOUNDER-OPERATING-GUIDE.md" }],
+  });
+  bus.observeToolResult({
+    toolName: "bash",
+    input: { command: "node --test tests/pi-resource-contract.test.mjs" },
+    content: [{ type: "text", text: "ℹ pass 17\nℹ fail 0" }],
+    details: { exitCode: 0 },
+  });
+  const settleRes = engine.evaluateBeforeSettle(bus.snapshot(), arbiter, {
+    assistantMessage: { content: [{ type: "text", text: "Updated docs/FOUNDER-OPERATING-GUIDE.md and verified tests." }] },
+  });
+  assert.equal(settleRes.fired, null, "Markdown doc must NEVER fire [smart:high-risk-tests]");
+});

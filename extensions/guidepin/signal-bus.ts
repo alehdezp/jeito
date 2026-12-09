@@ -1238,14 +1238,16 @@ export class SignalRingBuffer {
         if (!f.isTest) {
           this.editsInGuessLoopByFile.set(p, (this.editsInGuessLoopByFile.get(p) ?? 0) + 1);
           this.lastGuessLoopFile = p;
-          const cats = this.highRiskFiles.get(p) ?? new Set<HighRiskCategory>();
-          let addedHighRisk = false;
-          if (hasMoneyScalingArithmetic(body.split(/\r?\n/))) { cats.add("money"); addedHighRisk = true; }
-          if (PERSISTENCE_CONCURRENCY_RE.test(body)) { cats.add("persistence"); addedHighRisk = true; }
-          if (addedHighRisk) {
-            this.highRiskFiles.set(p, cats);
-            this.highRiskTestsRanAfterEdit = false;
-            this.highRiskAdversarialRanAfterEdit = false;
+          if (!/\.(?:md|mdx|txt|rst|json|jsonl|ya?ml|toml|lock|csv)$/i.test(p)) {
+            const cats = this.highRiskFiles.get(p) ?? new Set<HighRiskCategory>();
+            let addedHighRisk = false;
+            if (hasMoneyScalingArithmetic(body.split(/\r?\n/))) { cats.add("money"); addedHighRisk = true; }
+            if (PERSISTENCE_CONCURRENCY_RE.test(body)) { cats.add("persistence"); addedHighRisk = true; }
+            if (addedHighRisk) {
+              this.highRiskFiles.set(p, cats);
+              this.highRiskTestsRanAfterEdit = false;
+              this.highRiskAdversarialRanAfterEdit = false;
+            }
           }
         } else if (ADVERSARIAL_CHECK_RE.test(body)) {
           this.highRiskAdversarialRanAfterEdit = true;
@@ -1413,14 +1415,16 @@ export class SignalRingBuffer {
             anyNonTest = true;
             this.editsInGuessLoopByFile.set(p, (this.editsInGuessLoopByFile.get(p) ?? 0) + 1);
             this.lastGuessLoopFile = p;
-            const cats = this.highRiskFiles.get(p) ?? new Set<HighRiskCategory>();
-            let addedHighRisk = false;
-            if (hasMoneyScalingArithmetic(fileAddedLines)) { cats.add("money"); addedHighRisk = true; }
-            if (PERSISTENCE_CONCURRENCY_RE.test(fileAddedBody)) { cats.add("persistence"); addedHighRisk = true; }
-            if (addedHighRisk) {
-              this.highRiskFiles.set(p, cats);
-              this.highRiskTestsRanAfterEdit = false;
-              this.highRiskAdversarialRanAfterEdit = false;
+            if (!/\.(?:md|mdx|txt|rst|json|jsonl|ya?ml|toml|lock|csv)$/i.test(p)) {
+              const cats = this.highRiskFiles.get(p) ?? new Set<HighRiskCategory>();
+              let addedHighRisk = false;
+              if (hasMoneyScalingArithmetic(fileAddedLines)) { cats.add("money"); addedHighRisk = true; }
+              if (PERSISTENCE_CONCURRENCY_RE.test(fileAddedBody)) { cats.add("persistence"); addedHighRisk = true; }
+              if (addedHighRisk) {
+                this.highRiskFiles.set(p, cats);
+                this.highRiskTestsRanAfterEdit = false;
+                this.highRiskAdversarialRanAfterEdit = false;
+              }
             }
           } else if (ADVERSARIAL_CHECK_RE.test(addedBody)) {
             this.highRiskAdversarialRanAfterEdit = true;

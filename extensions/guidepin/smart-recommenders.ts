@@ -467,7 +467,8 @@ function buildHighRiskTestsCandidate(
 ): { candidate: HookCandidate; signals: SmartRecommenderFired["signals"] } | null {
   const hr: HighRiskDomainSignal = snap.highRiskDomainEdits;
   // Signal 1 (Context / Stakes): high-risk money/scaling or stateful store/persistence files edited
-  if (hr.files.length === 0 || hr.categories.length === 0) return null;
+  const codeFiles = hr.files.filter((f) => !/\.(?:md|mdx|txt|rst|json|jsonl|ya?ml|toml|lock|csv)$/i.test(f));
+  if (codeFiles.length === 0 || hr.categories.length === 0) return null;
   // Signal 2 (Behavior): tests ran after the high-risk edit AND assistant is settling (not asking a fork question)
   if (!hr.testsRanAfterEdit) return null;
   if (FORK_OR_QUESTION_CLOSEOUT_RE.test(assistantText)) return null;
@@ -476,11 +477,11 @@ function buildHighRiskTestsCandidate(
 
   const hasMoney = hr.categories.includes("money");
   const hasPersistence = hr.categories.includes("persistence");
-  const filesLabel = formatFileList(hr.files, 3);
-  const isJsTs = hr.files.some((f) => /\.(?:[cm]?[jt]sx?)$/i.test(f));
-  const isRust = !isJsTs && hr.files.some((f) => /\.rs$/i.test(f));
-  const isGo = !isJsTs && !isRust && hr.files.some((f) => /\.go$/i.test(f));
-  const isPython = !isJsTs && !isRust && !isGo && hr.files.some((f) => /\.py$/i.test(f));
+  const filesLabel = formatFileList(codeFiles, 3);
+  const isJsTs = codeFiles.some((f) => /\.(?:[cm]?[jt]sx?)$/i.test(f));
+  const isRust = !isJsTs && codeFiles.some((f) => /\.rs$/i.test(f));
+  const isGo = !isJsTs && !isRust && codeFiles.some((f) => /\.go$/i.test(f));
+  const isPython = !isJsTs && !isRust && !isGo && codeFiles.some((f) => /\.py$/i.test(f));
 
   let text: string;
   if (isJsTs) {
