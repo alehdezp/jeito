@@ -1002,7 +1002,21 @@ export default function promptRuntime(pi: ExtensionAPI) {
     const isChildSession = isVerifiedChildForGuidepin(ctx, typeof (pi as any).getAllTools === "function" ? (pi as any).getAllTools() : undefined);
     if (!isChildSession && !emittedSubagentVerifyForTurn && isSubagentEvalOrResearchWakeText(prompt)) {
       emittedSubagentVerifyForTurn = true;
-      parts.push(SUBAGENT_VERIFY_REMINDER);
+      let originMissionLine = "";
+      try {
+        const bEntries = branchEntries(ctx);
+        for (const e of bEntries) {
+          if (e?.type === "message" && e.message?.role === "user") {
+            const mc = e.message.content;
+            const rawU = (typeof mc === "string" ? mc : Array.isArray(mc) ? mc.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n") : "").trim();
+            if (rawU && !isSteerOrAutomatedWakeText(rawU) && !rawU.includes("<subagent_report ")) {
+              originMissionLine = `\nWhole-Session Mission (Human #1): ${rawU.replace(/\s+/g, " ").slice(0, 240)}`;
+              break;
+            }
+          }
+        }
+      } catch {}
+      parts.push(`${SUBAGENT_VERIFY_REMINDER}${originMissionLine}`);
       pi.appendEntry(SUBAGENT_VERIFY_ENTRY_TYPE, { at: Date.now(), via: "subagent_wake" });
     }
 
