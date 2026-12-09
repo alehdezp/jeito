@@ -127,6 +127,7 @@ test("current aggregate and standalone manifests expose every owned skill", asyn
       join(SUITE_ROOT, "skills", "jeito-setup", "SKILL.md"),
       join(SUITE_ROOT, "skills", "jeito-upstream-sync", "SKILL.md"),
       join(SUITE_ROOT, "skills", "port-session-to-t3", "SKILL.md"),
+      join(SUITE_ROOT, "skills", "product-genesis", "SKILL.md"),
       join(SUITE_ROOT, "skills", "subagent-mastery", "SKILL.md"),
       ...collectSkillFiles(join(codeweavePiRoot, "skills")),
       ...collectSkillFiles(join(websiftRoot, "skills")),

@@ -34,7 +34,7 @@ Dependencies matter: establish a candidate's required capability before spending
 
 1. **Choose the question.** Prioritize an unresolved issue that could change eligibility, implementation, recommendation, or confidence.
 2. **Choose the operation.** Read a known decisive URL directly. Search when the source is unknown. Use versioned docs, source/registry access, social evidence, or a specialist only when its distinct surface serves the question.
-3. **Construct the call.** Use discriminating terminology and supported parameters. Select time bounds for the question; search freshness is a retrieval filter, not proof of source validity. Add operators when they improve precision or recall, not to satisfy a formula.
+3. **Construct the call.** Use discriminating terminology and supported parameters. `web_search` defaults to `freshness: "all"` (no hidden 30-day cutoff): on fast-moving AI, web-stack, competitor, or market landscapes, pass `freshness: "week"` or `"month"` explicitly alongside historical baselines so 1–2 year old PageRank classics do not masquerade as "latest."
 4. **Inspect the receipt and sources.** Separate successful zero results, missing capability, provider failure, truncation, and inaccessible content. Read the decisive source and its caveats. A provider answer is a proposed synthesis to check.
 5. **Update the questions.** Confirm or reject an assumption; follow a consequential reference; split a broad question; reconcile a contradiction; or remove a branch that cannot change the result.
 6. **Choose again.** Continue, change terminology/source/method, read a deeper passage, resolve a local applicability check, or close. The next action should follow from the evidence.
@@ -68,7 +68,7 @@ For a decision-driving claim, retain the source, an actual locator when availabl
 
 One authoritative source can establish its documented contract. General effectiveness, superiority, or contested assertions may need independent corroboration or reproducible evidence. Independence follows provenance and method, not domain count or provider count. Mirrors and summaries of one origin do not provide corroboration.
 
-For studies, inspect the sample, baseline, measured outcome, significance where relevant, and threats to validity. For popularity or adoption, state what the metric measures; stars and downloads do not prove active use or quality. Bind external guidance to the local pinned version, platform, and observed behavior.
+For studies, benchmarks, and "best-practice" articles (including internal skills or playbooks), run a **Two-Way Precondition & Regime-Transfer Audit**: inspect sample, baseline, publication date, model capability tier, latency/cost envelope, and team scale — explicitly testing *why the source's conclusion might NOT transfer or might degrade performance in our current regime*, while holding stale training-data defaults to the exact same precondition bar.
 
 `web_fetch.query_terms` returns matched passages and cache line ranges. Inspect those ranges or broader context when needed. `objective` does not guide ordinary page ranking; it serves `llm_answer` and the separate large-page rescue. Generated prose remains lossy; cached source content is the locator authority. Fetch errors or no matches are not evidence of absence.
 

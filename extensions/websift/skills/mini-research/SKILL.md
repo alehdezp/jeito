@@ -24,7 +24,7 @@ A successful search is not the answer. Zero results may reflect vocabulary, inde
 
 ## Select the operation
 
-- `web_search`: discover URLs through one TinyFish Search request, never Serper or a provider fallback. Its default freshness is 30 days; use `all` when historical or undated material matters.
+- `web_search`: discover URLs through one explicit search dispatch (default `lane: "web"`, `freshness: "all"` — there is **no** automatic 30-day filter). On fast-moving AI, framework, competitor, or market questions, pass `freshness: "week"` or `"month"` explicitly so 1–2 year old SEO pages do not drown recent reality; use `freshness: "all"` when foundational or historical sources matter.
 - `web_fetch`: read known sources. `query_terms` adds ranked passages and exact cache ranges; inspect those ranges or broader content as needed. Page mode reuses the saved copy; ordinary-page download refreshes it.
 - `context7`: prefer it for unresolved third-party library API questions; match the project's version. If deferred, request its exact name through the available `tools` control.
 - `web_lookup`: before designing a new Pi extension or agent skill, discover existing ecosystem candidates. The npm branch is Pi packages, not general dependency search; inspect source before recommending.
@@ -34,9 +34,9 @@ Use a specialist when its distinct evidence surface is useful, without automatic
 
 ## Match support to the claim
 
-Search snippets and generated answers are leads. Fetched content proves what that source says, not automatically that it is true or applies locally. One authoritative source can establish its own documented contract; broader or contested claims may need independent evidence.
+Search snippets and generated answers are leads. Fetched content proves what that source says, not automatically that it is true or transfers to our problem.
 
-Check source identity, version/date, exact support, and material limits. Cite the source actually read. Keep inference distinguishable from the source's statement. Do not invent cache ranges or other locators.
+Check source identity, exact publication date/version, and **Two-Way Regime Transfer**: list the source's load-bearing preconditions (model capability era, scale, latency, cost, user workflow) and test them against our actual constraints — disqualifying 3-month-old best practices *or* 2-year-old training defaults wherever a precondition mismatches. Keep inference distinct from observed source facts.
 
 Use [evidence and warrants](../research/references/evidence-and-warrants.md) when support is ambiguous, and [social and gated sites](../research/references/social-and-gated-sites.md) when those surfaces matter.
 

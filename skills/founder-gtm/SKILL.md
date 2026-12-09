@@ -15,27 +15,28 @@ Use when sharpening product positioning, tearing down competitors, writing landi
 - **Facts vs. inferences:** always separate what was directly observed from strategic hypotheses.
 - **Human voice, no em-dash overuse:** Write like a sharp human operator: zero AI tells, zero stock filler, and no em-dash ('—') overuse in landing pages, emails, or launch posts.
 
-## Step 1. Repo & notes-grounded `.agents/product-marketing.md`
+## Step 1. Grounded Buyer & Mechanism Framing (Greenfield OR Existing Repo — Zero Unrequested `.md` Files)
 
-Before writing a single headline, run 1 `codemode` perception pass across real product evidence:
-- Inspect actual code capabilities, recent `git log` diffs, pricing/billing/limit configs, and README/docs.
-- Search founder, sales, and customer `.md`/`.txt` notes via `docs_search` or `survey.corpus` (`read` exact sections) to capture verbatim buyer language and recurring objections.
+Before writing a single headline, ground positioning in real evidence — **never** create unrequested Markdown brief files on disk unless the user explicitly asks to save one:
+- **Existing product/repo:** Inspect actual code capabilities, recent `git log` diffs, pricing/limit configs, and founder/customer notes (`docs_search` / `read`) for verbatim buyer language.
+- **Zero-to-one greenfield company/product:** Anchor in live competitor pricing/limits, recent market shifts (`freshness: "month"` / `"week"`), verbatim practitioner complaints (`lane: "x"` / forums), and externally-priced unit-economics cliffs (`codemode`).
 
-Create or update `.agents/product-marketing.md` (confirm before overwriting existing user-authored positioning) with six tight sections:
-1. **ICP & Switching Trigger:** exact buyer role, broken current workflow, and the concrete event that makes them look for a switch.
-2. **Real Outcome:** measurable before → after change in the buyer's workflow (not an internal feature inventory).
-3. **Differentiating Mechanism:** how the code/architecture actually produces that outcome, anchored to real `path:line` or diff proof.
-4. **Non-Goals & Anti-ICP:** who this product intentionally does *not* serve and why.
-5. **Founder Voice:** direct tone, domain vocabulary, banned phrases, and verbatim customer phrasings worth reusing.
-6. **2×2 Strategic Tension Map:** two honest category tradeoff axes showing where incumbents cluster and why our wedge is structurally hard for them to copy.
+Establish six causal elements directly in your reasoning (or in `intent.bet(...)` for live greenfield bets):
+1. **ICP & Switching Trigger:** exact buyer role, broken current workflow, and the concrete event that forces a switch.
+2. **Real Outcome:** measurable before -> after change in the buyer's day (never an internal feature list).
+3. **Differentiating Mechanism & Decision Diff:** how our system produces that outcome, naming which standard incumbent/textbook default we rejected and why.
+4. **Non-Goals & Anti-ICP:** who this product intentionally refuses to serve and why.
+5. **Founder Voice:** direct human operator tone, domain vocabulary, banned AI clichés, and verbatim buyer phrasings.
+6. **2×2 Category Tension:** two honest tradeoff axes showing why incumbents are structurally trapped away from our wedge.
 
-## Step 2. Evidence-anchored competitor teardown
+## Step 2. Recent-Regime (`7–30d`) Competitor Teardown & Precondition Check
 
-Research real alternatives via `web_search` across three lanes, then read primary bytes via `web_fetch` (using `focus` / `query_terms` on large pages — never treat search snippets as facts):
-- `lane: "web"`: official homepages, pricing tables, limits, docs, and changelogs.
-- `lane: "semantic"` (Exa): deep technical comparisons, architecture posts, and category alternatives.
-- `lane: "x"`: practitioner complaints, migration threads, and unfiltered launch reactions.
+Research real alternatives via `web_search` (`web_search` defaults to `freshness: "all"`, so pass `freshness: "month"` or `"week"` explicitly for current pricing, launches, and fast-moving AI/web categories!), then read primary bytes via `web_fetch` (`.tables()`, `focus` / `query_terms` — never treat search snippets as facts):
+- `lane: "web"` (`freshness: "month"` / `"all"`): official homepages, pricing tables, plan limits, docs, and recent changelogs.
+- `lane: "semantic"` (Exa): deep technical teardowns, architecture posts, and category alternatives.
+- `lane: "x"` (`freshness: "month"`): practitioner complaints, migration threads, and unfiltered buyer reactions.
 
+Apply a **Two-Way Precondition Check** to any competitor pattern or growth playbook before copying or rejecting it (checking whether its buyer ACV, channel, latency, or model-cost regime actually matches ours).
 Present findings in two strictly separated blocks:
 - **Observed Facts (`URL + YYYY-MM-DD`):** exact pricing, plan limits, shipped capabilities, and verbatim practitioner complaints with links.
 - **Inferences:** positioning gaps, pricing vulnerabilities, and wedge hypotheses — explicitly marked as unproved interpretations.

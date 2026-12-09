@@ -50,6 +50,7 @@
       "./skills/continue-session-in-worktree",
       "./skills/subagent-mastery",
       "./skills/founder-gtm",
+      "./skills/product-genesis",
       "./skills/architecture-deepen",
       "./extensions/*/skills"
     ]

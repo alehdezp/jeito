@@ -13,8 +13,9 @@ Use when an ask lacks an action-changing outcome, audience, trigger, success bar
 ## 1. Silent Fact-Finding & Premise Collision First
 
 1. **Check facts yourself before speaking.** Inspect the codebase, data files, active docs/ADRs, prior human rulings (`intent.current()` / `decisions.md`), and live web/package behavior first. Distinguish verified facts, inferences, and open decisions — **never** ask the user to verify something tools can establish.
-2. **Stress-test the premise before accepting the box.** Treat the initial sketch or conventional startup playbook as Hypothesis #0:
-   - On open-ended greenfield UX, product architecture, or multi-system bets, form your own concrete `>=120`-character hypothesis in `<thinking>` and collide it once via `council.spar({ question, myHypothesis })` (where Blind Peer A invents unanchored from pure user intent while Peer B attacks hidden reality boundaries) — or dispatch 1–2 parallel sub-lens explorers carrying pure intent.
+2. **Stress-test the premise with pre-code reality oracles (and complexity-gated council, never default):** Treat the initial sketch or conventional startup playbook as Hypothesis #0:
+   - First test checkable assumptions with cheap outside-world oracles (recent `7–30d` competitor/pricing `web_fetch`, externally-priced kill-cliff math in `codemode`, or a quick UX/repo check), applying the **Decision-Diff Test** (*which textbook default do this problem's real constraints force us to reject?*).
+   - Summon Cross-Family Council (`council.spar(question, { myHypothesis, crossFamily: true })`) **only** when the user asks OR when **lock-in is high and physical oracles leave competing worldviews open** (zero-to-one product/company genesis, pre-code UX/stack/module bets, conflicting recent research, GTM strategy) — never by default on routine tasks.
    - If evidence or mechanics show the initial framing caps the outcome at `1x` or hides a trap, **Question 1 becomes `Reframe (higher-ceiling path) vs. Original Sketch`**, backed by the exact mechanism.
 3. **Pick the right mode by dependency frontier (never dump a questionnaire):**
    - **Mode A — Goal or core outcome unclear:** State your sharpest one-sentence reading of the intent and ask **one** question whose answer determines the goal. Hold downstream questions because this answer can reshape everything.
