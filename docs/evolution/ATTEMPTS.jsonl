@@ -8,3 +8,4 @@
 {"attemptId":"att-mxfuv1wn","ts":"2026-12-09T08:17:37.127Z","candidateSha":"0b98839","hypothesisId":"EXP-015","tasks":["CLARIFY-TEAM-01"],"negativeControls":[]}
 {"attemptId":"att-mxfyuspg","ts":"2026-12-09T10:09:23.668Z","candidateSha":"dc7bfae","hypothesisId":"EXP-019-022","tasks":["MARATHON-CHAOS-01"],"negativeControls":[]}
 {"attemptId":"att-mxg1vaku","ts":"2026-12-09T11:33:45.678Z","candidateSha":"71dd099","hypothesisId":"EXP-023-TO-025-PRODUCT-GENESIS","tasks":["GENESIS-LIVE-01"],"negativeControls":[]}
+{"attemptId":"att-mxg3eokz","ts":"2026-12-09T12:16:49.907Z","candidateSha":"6c82df6","hypothesisId":"EXP-026-TO-027-UX-RESEARCH-SYSTEM-SHAPE","tasks":["RESEARCH-UX-SHAPE-01"],"negativeControls":[]}
