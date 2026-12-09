@@ -568,9 +568,9 @@ export function stageAggregateRelease(repoRoot, stagedDir) {
     safeCopyTree(join(canonicalRepoRoot, "config"), join(tmpStage, "config"));
     safeCopyTree(join(canonicalRepoRoot, "docs", "playbooks"), join(tmpStage, "docs", "playbooks"));
     safeCopyTree(join(canonicalRepoRoot, "skills"), join(tmpStage, "skills"));
+    safeCopyTree(join(canonicalRepoRoot, "roles"), join(tmpStage, "roles"));
     safeCopyTree(join(canonicalRepoRoot, "shared"), join(tmpStage, "shared"));
     safeCopyTree(join(canonicalRepoRoot, "bin"), join(tmpStage, "bin"));
-
     // 2. All 9 workspace extensions.
     for (const extName of STAGED_EXTENSIONS) {
       const extSrc = join(canonicalRepoRoot, "extensions", extName);

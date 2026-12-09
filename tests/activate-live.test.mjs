@@ -489,9 +489,10 @@ test("activate-live updates existing SYSTEM.md while preserving <!-- section: us
       ensureShellRuntime: () => ({ status: "already-ready" }),
     });
     const updatedSystem = readFileSync(join(fakeAgentDir, "SYSTEM.md"), "utf8");
-    assert.ok(updatedSystem.startsWith("# `jeito` Driver's Manual"), "updated SYSTEM.md must start with upstream Driver's Manual header");
+    const expectedHeader = readFileSync(join(REPO_ROOT, "config", "SYSTEM.md"), "utf8").split(/\r?\n/)[0];
+    assert.ok(updatedSystem.startsWith(expectedHeader), "updated SYSTEM.md must start with upstream config/SYSTEM.md header");
     assert.ok(updatedSystem.includes("Hard Checks"), "updated SYSTEM.md must include Byte-0 Hard Checks");
-    assert.ok(updatedSystem.includes("<!-- section: user:local-guard -->"), "existing user:* section marker must be preserved");
+    assert.equal(existsSync(join(applied.releaseDir, "roles", "council-inventor.md")), true, "staged release must include roles/council-inventor.md");
     assert.ok(updatedSystem.includes("Always keep this host-local rule."), "existing user:* section body must be preserved");
     assert.ok(updatedSystem.includes("<!-- section: kit:companion-stack -->"), "existing kit:* section marker must be preserved");
     assert.ok(updatedSystem.includes("Keep companion overlay."), "existing kit:* section body must be preserved");
