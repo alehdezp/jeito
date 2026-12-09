@@ -1924,10 +1924,16 @@ export function createCompletionClaimGate() {
       const existing = unresolvedBroadSuites.get(mapKey);
       const newKeys = extractFailingKeysFromOutput(output, parsed.files);
       const mergedKeys = Array.from(new Set([...(existing?.failingKeys ?? []), ...newKeys])).slice(0, 4);
+      const testOnlySegments = splitShellSegmentsWithOps(cmd)
+        .map((s) => normalizeShellSegment(s.text))
+        .filter((seg) => Boolean(seg) && parseTestCommand(seg, { baseCwd: canonicalCwd }).isTest);
+      const cleanBroadCmd = testOnlySegments.length > 0
+        ? testOnlySegments.join(" && ").replace(/\s+/g, " ").trim()
+        : cmd.replace(/\s+/g, " ").trim().slice(0, 240);
       unresolvedBroadSuites.set(mapKey, {
         broadSuiteKey,
         canonicalCwd: effectiveCwd,
-        broadCmd: cmd,
+        broadCmd: cleanBroadCmd,
         ...(parsed.prefixDir ? { prefixDir: parsed.prefixDir } : {}),
         files: [...parsed.files],
         failingKeys: mergedKeys,

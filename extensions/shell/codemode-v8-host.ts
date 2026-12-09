@@ -1031,6 +1031,31 @@ export function formatV8ReplResult(
         : logsText;
       bodyBlocks.push(clippedLogs);
     }
+    if (typeof safeValue === "string" && safeValue.length > 0) {
+      const headChars = 9000;
+      const tailChars = 2200;
+      const preview = safeValue.length > headChars + tailChars + 200
+        ? `${safeValue.slice(0, headChars)}\n…[spilled middle (${formatEvidenceSize(valBytes)}) → ${spillId}]…\n${safeValue.slice(-tailChars)}`
+        : safeValue;
+      bodyBlocks.push(preview);
+    } else if (safeValue && typeof safeValue === "object" && !Array.isArray(safeValue)) {
+      const inlineSmall: Record<string, unknown> = {};
+      let inlineBudget = 0;
+      let inlineCount = 0;
+      for (const [k, v] of Object.entries(safeValue as Record<string, unknown>)) {
+        try {
+          const s = JSON.stringify(v);
+          if (typeof s === "string" && s.length <= 3500 && inlineBudget + s.length <= 12000) {
+            inlineSmall[k] = v;
+            inlineBudget += s.length;
+            inlineCount++;
+          }
+        } catch {}
+      }
+      if (inlineCount > 0) {
+        bodyBlocks.push(`[Inline top-level fields <=3.5KB (${inlineCount}/${Object.keys(safeValue as object).length})]\n${JSON.stringify(inlineSmall, null, 2)}`);
+      }
+    }
     bodyBlocks.push(
       `[spilled ${formatEvidenceSize(combinedBytes)} → ${spillId} (ShapeDigest v2)]\n${shapeDigestText}\n`
       + `→ Inspect: spill.get("${spillId}", "$keys") | spill.slice("${spillId}", 1, 80) | spill.search("${spillId}", "pattern")`,

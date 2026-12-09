@@ -28,6 +28,7 @@ import {
   reflectSessionDriver,
   auditChaosMarathon,
   auditProductGenesis,
+  auditDogfoodSession,
 } from "../scripts/evolve.mjs";
 import {
   buildCeilingJudgePrompt,
@@ -644,6 +645,25 @@ test("12. auditProductGenesis flags unrequested .md spec-doc graveyards and trac
     const bloatedRes = auditProductGenesis({ sessionPath: cleanSess, wsDir: wsClean });
     assert.equal(bloatedRes.ok, false);
     assert.deepEqual(bloatedRes.unrequestedMarkdownFiles, ["PRD.md"]);
+
+    // 13. EXP-029: auditDogfoodSession catches tools-not-a-function, blind string spill-chases, and git-capturing flaky warnings
+    const dogfoodSess = join(dir, "dogfood.jsonl");
+    writeFileSync(
+      dogfoodSess,
+      [
+        JSON.stringify({ message: { role: "assistant", content: [{ type: "toolCall", name: "codemode", arguments: { code: "return big;" } }] } }),
+        JSON.stringify({ message: { role: "toolResult", toolName: "codemode", isError: false, content: "[spilled 74.9KB → ev_abc (ShapeDigest v2)]\nstr(~75.0KB)" } }),
+        JSON.stringify({ message: { role: "assistant", content: [{ type: "toolCall", name: "codemode", arguments: { code: "await tools({ request: 'x' });" } }] } }),
+        JSON.stringify({ message: { role: "toolResult", toolName: "codemode", isError: true, content: "TypeError: tools is not a function" } }),
+        JSON.stringify({ message: { role: "toolResult", toolName: "bash", isError: true, content: "cwd does not exist: /tmp/foo\n[jeito hint] Shell output is reduced, not the file" } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const df = auditDogfoodSession({ sessionPath: dogfoodSess });
+    assert.equal(df.spillChaseCount, 1);
+    assert.equal(df.spillChaseChains[0].kind, "BLIND_STRING_SPILL");
+    assert.equal(df.topErrorClusters[0].signature, "codemode: TypeError: tools is not a function");
+    assert.equal(df.hookNoiseCount, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

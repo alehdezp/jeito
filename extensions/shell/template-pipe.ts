@@ -479,6 +479,10 @@ function expandSingleHop(
       // Leave unrecognized namespaces untouched (zero false-positive failures on foreign templates)
       continue;
     }
+    if (/[<>]/.test(sel) || /(?:^|:)\.\.\.(?:$|:)/.test(sel)) {
+      // Leave documentation placeholder examples (angle-bracket or ellipsis selectors) untouched
+      continue;
+    }
     out += unescapePipeTokens(input.slice(lastIndex, idx));
     lastIndex = idx + match[0].length;
     const remaining = Math.max(256, maxCallBytes - totalInsertedBytes);

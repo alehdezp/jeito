@@ -5688,6 +5688,9 @@ export function buildShadowedGlobalHint(errorText: string): string | undefined {
   const headline = String(errorText ?? "").split("\n", 1)[0] ?? "";
   const m = /\bTypeError:\s+([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)?\s+is not a function\b/.exec(headline);
   const root = m?.[1];
+  if (root === "tools" && /\bTypeError:\s+tools\s+is not a function\b/.test(headline)) {
+    return "Hint: inside V8 codemode call await tools.<toolName>({ ...args }) as a method (e.g. await tools.pi_loaded_tools({})), or pass interpreter: 'node' where tools({ request, arguments }) is also callable.";
+  }
   if (!root || !JEITO_PRELUDE_GLOBALS.has(root)) return undefined;
   const alt = root === "all" ? "Promise.all([...])" : `tools.${root}(...)`;
   return `Hint: top-level binding '${root}' shadowed jeito's global '${root}' in the persistent V8 heap — rename the variable or call ${alt}.`;

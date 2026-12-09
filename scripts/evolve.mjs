@@ -1293,6 +1293,109 @@ export function auditProductGenesis({ sessionPath, wsDir = "", seedFiles = [] })
   };
 }
 
+export function auditDogfoodSession({ sessionPath }) {
+  const raw = readFileSync(sessionPath, "utf8");
+  const lines = raw.split("\n").filter(Boolean);
+  const toolErrorClusters = new Map();
+  const spillChaseChains = [];
+  const hookNoise = [];
+  let editDraftRecoveries = 0;
+  let totalToolCalls = 0;
+  let totalToolErrors = 0;
+  let lastSpillTurn = null;
+
+  let turnIndex = 0;
+  for (const line of lines) {
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const msg = row?.message ?? row;
+    if (!msg) continue;
+    if (msg.role === "assistant") {
+      turnIndex++;
+      const blocks = Array.isArray(msg.content) ? msg.content : [];
+      for (const b of blocks) {
+        if (b?.type === "toolCall") {
+          totalToolCalls++;
+          if (b.name === "codemode" && lastSpillTurn && turnIndex <= lastSpillTurn.turn + 2) {
+            spillChaseChains.push({
+              spillTurn: lastSpillTurn.turn,
+              followUpTurn: turnIndex,
+              kind: lastSpillTurn.kind,
+            });
+            lastSpillTurn = null;
+          }
+        }
+      }
+    } else if (msg.role === "toolResult") {
+      const toolName = String(msg.toolName || "unknown");
+      const text = Array.isArray(msg.content)
+        ? msg.content.filter((c) => c?.type === "text").map((c) => c.text || "").join("\n")
+        : typeof msg.content === "string"
+          ? msg.content
+          : "";
+      if (/\[spilled\s+[\d.]+K?M?B\s+→\s+ev_/.test(text)) {
+        const blindStr = /ShapeDigest v2\)\]\s*str\(~[\d.]+K?B\)/.test(text);
+        lastSpillTurn = { turn: turnIndex, kind: blindStr ? "BLIND_STRING_SPILL" : "OBJECT_SPILL" };
+      } else if (/GCF profile=generic[\s\S]*?\|\s*<\d+B>\s*$/m.test(text)) {
+        lastSpillTurn = { turn: turnIndex, kind: "GCF_PLACEHOLDER_CLIP" };
+      }
+      if (/parked as patch_draft_\d+/.test(text)) editDraftRecoveries++;
+      if (/cwd does not exist:/i.test(text) && /\[jeito hint\]\s*Shell output is reduced/i.test(text)) {
+        hookNoise.push({ turn: turnIndex, kind: "SHELL_REDUCED_HINT_ON_MISSING_CWD" });
+      }
+      if (/\[L2_FLAKY_UNRESOLVED:[\s\S]*?\bgit\s+(?:commit|push)\b/i.test(text)) {
+        hookNoise.push({ turn: turnIndex, kind: "FLAKY_SUITE_CAPTURED_GIT_RELEASE_SCRIPT" });
+      }
+      if (msg.isError === true) {
+        totalToolErrors++;
+        const clean = text.replace(/\s+/g, " ").trim();
+        let sig = `${toolName}: ${clean.slice(0, 90)}`;
+        if (/tools is not a function/.test(clean)) sig = "codemode: TypeError: tools is not a function";
+        else if (/TypeError: [A-Za-z_$][\w$]* is not a function/.test(clean)) sig = `codemode: ${/TypeError: [A-Za-z_$][\w$]* is not a function/.exec(clean)[0]}`;
+        else if (/cwd does not exist:/i.test(clean)) sig = `${toolName}: cwd does not exist`;
+        else if (/Access to secret path is blocked/i.test(clean)) sig = `${toolName}: secret-path block (${/:\s*(\S+)/.exec(clean)?.[1] ?? "path"})`;
+        else if (/match_not_found/i.test(clean)) sig = "edit: REPLACE MATCH not found";
+        else if (/syntax_regression_refused/i.test(clean)) sig = "edit: syntax_regression_refused";
+        else if (/ERR_MODULE_NOT_FOUND/.test(clean)) sig = `${toolName}: ERR_MODULE_NOT_FOUND (worktree deps)`;
+        const prev = toolErrorClusters.get(sig) ?? { count: 0, turns: [] };
+        prev.count++;
+        if (prev.turns.length < 6) prev.turns.push(turnIndex);
+        toolErrorClusters.set(sig, prev);
+      }
+    } else if (msg.role === "user") {
+      const uText = Array.isArray(msg.content)
+        ? msg.content.filter((c) => c?.type === "text").map((c) => c.text || "").join("\n")
+        : typeof msg.content === "string"
+          ? msg.content
+          : "";
+      if (/^\[smart:([a-z0-9_-]+)\]/i.test(uText.trim())) {
+        hookNoise.push({ turn: turnIndex, kind: `SMART_HOOK:${/^\[smart:([a-z0-9_-]+)\]/i.exec(uText.trim())[1]}` });
+      }
+    }
+  }
+
+  const topErrorClusters = [...toolErrorClusters.entries()]
+    .map(([signature, v]) => ({ signature, count: v.count, turns: v.turns }))
+    .sort((a, b) => b.count - a.count);
+
+  return {
+    sessionPath,
+    totalAssistantTurns: turnIndex,
+    totalToolCalls,
+    totalToolErrors,
+    editDraftRecoveries,
+    spillChaseCount: spillChaseChains.length,
+    spillChaseChains: spillChaseChains.slice(-15),
+    hookNoiseCount: hookNoise.length,
+    hookNoise: hookNoise.slice(-15),
+    topErrorClusters: topErrorClusters.slice(0, 15),
+  };
+}
+
 async function runCli() {
   const [subcmd, ...rest] = process.argv.slice(2);
   if (!subcmd || subcmd === "--help" || subcmd === "-h" || subcmd === "help") {
@@ -1706,17 +1809,18 @@ async function runCli() {
   if (subcmd === "worktree") {
     const [action, ...wRest] = rest;
     const { flags } = parseFlags(wRest);
-    const links = [
+    const symlinkDirs = [
       "node_modules",
-      "extensions/shell/.runtime",
       "extensions/codeweave-pi/node_modules",
       "extensions/draft-lift/node_modules",
       "extensions/tooltap/node_modules",
     ];
+    const runtimeRel = "extensions/shell/.runtime";
     if (action === "clean") {
-      for (const rel of links) {
+      for (const rel of symlinkDirs) {
         spawnSync("rm", ["-f", join(REPO_ROOT, rel)]);
       }
+      spawnSync("rm", ["-rf", join(REPO_ROOT, runtimeRel)]);
       console.log("Cleaned temporary worktree runtime symlinks.");
       return;
     }
@@ -1727,14 +1831,30 @@ async function runCli() {
       console.log("Already in primary worktree or no primary found; nothing to symlink.");
       return;
     }
-    for (const rel of links) {
+    for (const rel of symlinkDirs) {
       const src = join(primary, rel);
       const dst = join(REPO_ROOT, rel);
       if (existsSync(src) && !existsSync(dst)) {
         spawnSync("ln", ["-sfn", src, dst]);
       }
     }
+    // Copy extensions/shell/.runtime as a real directory (not an escaping symlink) so activate-live.test.mjs passes alongside resource tests
+    const rtSrc = join(primary, runtimeRel);
+    const rtDst = join(REPO_ROOT, runtimeRel);
+    if (existsSync(rtSrc) && !existsSync(rtDst)) {
+      spawnSync("cp", ["-R", rtSrc, rtDst]);
+    }
     console.log(`Linked runtime/node_modules from ${primary} into ${REPO_ROOT}.`);
+    return;
+  }
+
+  if (subcmd === "self-audit") {
+    const { flags, positional } = parseFlags(rest);
+    const sessionPath = resolve(String(flags.session || positional[0] || ""));
+    if (!sessionPath || !existsSync(sessionPath)) {
+      throw new Error(`evolve self-audit requires --session <path.jsonl> (got: ${sessionPath})`);
+    }
+    console.log(JSON.stringify(auditDogfoodSession({ sessionPath }), null, 2));
     return;
   }
 

@@ -1722,7 +1722,7 @@ function formatSiblingSummary(
   return lines.join("\n");
 }
 
-export const VERBATIM_SMALL_RETURN_BYTES = 12_288;
+export const VERBATIM_SMALL_RETURN_BYTES = 18_432;
 
 export function formatReturnForModel(
   value: unknown,
@@ -1787,7 +1787,7 @@ export function formatReturnForModel(
     }
     const preview = sliceAndProject(safeValue, undefined, {
       defaultPreviewRows: 20,
-      blobThresholdBytes: options.blobThresholdBytes,
+      blobThresholdBytes: options.blobThresholdBytes ?? 640,
     });
     const anomalyLine = preview.anomalyPreview && preview.anomalyPreview.length > 0
       ? `\nPreview anomalies: ${preview.anomalyPreview.map((a) => `@r${a.rowIndex} (${a.reasons.slice(0, 3).join(", ")})`).join("; ")}`
@@ -1813,7 +1813,7 @@ export function formatReturnForModel(
       }
       const preview = sliceAndProject(safeValue, undefined, {
         defaultPreviewRows: 20,
-        blobThresholdBytes: options.blobThresholdBytes,
+        blobThresholdBytes: options.blobThresholdBytes ?? 640,
       });
       const anomalyLine = preview.anomalyPreview && preview.anomalyPreview.length > 0
         ? `\nPreview anomalies: ${preview.anomalyPreview.map((a) => `@r${a.rowIndex} (${a.reasons.slice(0, 3).join(", ")})`).join("; ")}`

@@ -1514,7 +1514,15 @@ if (SOCK && TOKEN) {
   };
 
   const _guard = new Set(["then", "toJSON", "valueOf", "constructor", "__proto__"]);
-  const tools = new Proxy(Object.create(null), {
+  const _toolsCall = (req, extra) => {
+    if (typeof req === "string") return _hintPromise(_callTool("tools", { request: req, ...(extra && typeof extra === "object" ? { arguments: extra } : {}) }));
+    if (req && typeof req === "object" && typeof req.request === "string") {
+      if (req.arguments && typeof req.arguments === "object") return _hintPromise(_callTool(String(req.request), req.arguments));
+      return _hintPromise(_callTool("tools", req));
+    }
+    throw new TypeError("tools(...) expects { request: '<toolName>', arguments?: {...} } or tools.<toolName>({...})");
+  };
+  const tools = new Proxy(_toolsCall, {
     get(_t, prop) {
       if (typeof prop === "symbol" || _guard.has(prop)) return undefined;
       return (args) => _hintPromise(_callTool(String(prop), args ?? {}));
