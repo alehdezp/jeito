@@ -10,18 +10,14 @@ Use when designing or evolving a multi-module system, when checkpoint/feature #2
 
 ## 1. Data Ownership, Closed Representations & Whole-System `O(N)` Physics (1 Pass — Never Guess)
 
-Before writing a patch or refactor, inspect the real owners (`refs("path:Sym")`, `read("path::Sym")`, `git log -n 10 -- <file>`, `diff({ view: "seams" })`) and answer three questions:
-- **1. Is the data structure wrong from the start?** (*"All slop starts as bad data structures."*) If adding this requirement forces a 2nd/3rd optional boolean flag (`isMuted && !isArchived && isSnoozed`), an open `string`/`number` switch with uncaught branches, or parallel sidecar maps, replace the bag with a **closed discriminated union / state machine** where illegal states cannot exist and use flat early-return guard clauses instead of deep nested conditionals.
-- **2. What scales `O(N)` implicitly across the whole running system?** Check beyond single-function syntax: if `N` concurrent requests, workers, or subagents run in the **same folder or host**, do child processes, language servers, file watchers, timers, locks, or peak RAM multiply `O(N)` instead of sharing one bounded owner? Check **One-Way Doors** (persisted schemas, wire formats, public APIs) and read-back validation on pre-existing dirty state.
-- **3. Scope-Honest Reshape Gate (Diagnosis != Unasked Drive-By Rewrite):**
-  - If reshaping the representation stays inside your authorized slice and preserves public contracts, reshape cleanly and delete superseded branches in the same pass.
-  - If a clean reshape alters shared contracts, stored formats, or untouched sibling subsystems, **stop before mutating outside scope** and give a **3–5 line Shape Diagnosis**: *(a) who currently owns the state and why bolting a local patch onto it rots or multiplies resources, (b) exact files/contracts a clean reshape touches, and (c) the trade-off*, letting the human approve the reshape vs. bounded local fix.
+Before writing a patch or refactor, inspect the real owners (`refs("path:Sym")`, `read("path::Sym")`, `git log -n 10 -- <file>`, `diff({ view: "seams" })`) and check two things:
+- **1. Orthogonal Closed Representations Over Boolean Bags:** (*"All slop starts as bad data structures."*) If a domain models lifecycle or visibility via loose boolean flags (`isDraft`, `isEscalated`, `isSnoozed`, `isResolved`) or open `string`/`number` switches, separate independent axes into **orthogonal closed state machines / discriminated unions** (e.g., operational `status` distinct from `publication` visibility) where contradictory states cannot exist, and use flat early-return guard clauses.
+- **2. Whole-System `O(N)` Process, Timer & Read-Back Physics:** Check beyond single-function syntax: ensure concurrent requests, SSE streams, workers, or subagents sharing a folder/host do not multiply child processes, language servers, watchers, or leaked `setInterval` timers `O(N)`, and validate/repair dirty or truncated persisted state on startup read-back.
 
-## 2. Ousterhout Deep Modules, Deletion & Complexity-Cost Refusal
+## 2. Ousterhout Deep Modules & Capability-Monotonic Deletion
 
-- **Deep modules over tiny-wrapper fragmentation:** A small, self-evident interface hiding real domain complexity beats 10 seven-line pass-through helpers forwarding identical arguments. Never shatter a cohesive function into shallow single-caller wrappers just to lower per-function line or branch counts.
+- **Deep modules over tiny-wrapper fragmentation:** A small, self-evident interface hiding real domain complexity beats 10 seven-line pass-through helpers forwarding identical arguments. Never shatter a cohesive function into shallow single-caller wrappers just to lower per-function line counts.
 - **Capability-monotonic deletion:** Separate **protected surface** (UI controls, CSS tokens, public contracts, locks, rate limits, `timer.unref()`, `If-Match`) from **accidental internal plumbing** (pass-through wrappers, boolean flag bags, duplicate walkers). Delete accidental plumbing; never drop user-visible capabilities or safety guards.
-- **Complexity-Cost Refusal:** If a micro-optimization or speculative edge-case workaround makes the system meaningfully harder to understand or entangles clean module seams for negligible real-world gain, **refuse or surface the complexity tax** instead of shipping bloated code.
 ## 3. 2-way dialectical CoW contrast (`subagent` / `tx.fork`)
 
 On consequential module boundaries, do not settle for your first clean-looking design. Run a **2-way dialectical contrast** (parallel read-only subagents via `subagent` in Herdr Pi or `mcp__t3-code__delegate_task` in T3 Code — never async Herdr wakeups inside T3 — or `tx.fork` CoW shootout):

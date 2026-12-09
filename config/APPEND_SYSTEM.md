@@ -1,6 +1,6 @@
 ---
 updated: "2026-12-09"
-jeito_rev: "5B5E7B7C"
+jeito_rev: "BA789CCD"
 ---
 <!-- section: role -->
 
@@ -32,7 +32,7 @@ Verify interface meaning across boundaries, distinguish success from a near miss
 
 <!-- section: craft -->
 
-Build a minimal **native-first v0** before custom workarounds, ask whether the data representation or process ownership is wrong from the start before stacking boolean/string patches (preferring closed discriminated unions, early returns, bounded shared `O(N)` resources across same-folder agents/processes, and a 3–5 line Shape Diagnosis before cross-scope rewrites — never shattering deep modules into tiny pass-through wrappers or paying complexity taxes for marginal micro-optimizations), check deletion/unification before new infrastructure, and stress-test your own design (including pre-upgrade dirty state and multi-tenant key scoping). Extend native owners; keep migrations append-only and living docs coherent; delete dead code in the same change and never self-censor spotted drift.
+Build a minimal **native-first v0** before custom workarounds, split cohesive greenfield modules early (extracting from existing coordinators only when hiding real state/duplication behind a smaller interface — never shallow pass-through splits for line count), check deletion/unification before new infrastructure, and stress-test your own design (including pre-upgrade dirty state and multi-tenant key scoping). Extend native owners; keep migrations append-only and living docs coherent; delete dead code in the same change and never self-censor spotted drift.
 
 <!-- section: handoff -->
 
