@@ -473,7 +473,45 @@ const VERIFY_FIRST_ERROR_RE = /\bERROR\b|error\[E|panicked at|\bFAIL\b|✖|Error
 const VERIFY_WARN_FALLBACK_RE = /\bWARN\b/;
 const VERIFY_FRAME_SEARCH_HINT = '[search full verify log: frames.search("last:edit", "error|FAIL|panicked")]';
 
+const PASSING_TEST_LINE_RE = /^\s*(?:✔\s+|ok\s+\d+\b|test\s+\S+\s+\.\.\.\s+ok\s*$|test_[A-Za-z0-9_]+\s+\([^)]+\)\s+\.\.\.\s+ok\s*$)/;
+const VERIFY_ANY_ANOMALY_RE = /(?:\b(?:WARN(?:ING)?|DEPRECATION|ERROR|TODO|PANIC(?:KED)?)\b|\bFAIL(?:ED|ING)?\b(?!\s*:?\s*0\b)|(?<!\b0\s)failed\b|✖)/i;
+
+function foldAllGreenPassingLines(output: string): string {
+  if (VERIFY_ANY_ANOMALY_RE.test(output)) return output;
+  const lines = output.split("\n");
+  const passIdxs: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (PASSING_TEST_LINE_RE.test(lines[i]!)) passIdxs.push(i);
+  }
+  if (passIdxs.length <= 10) return output;
+  const keepSet = new Set<number>([
+    ...passIdxs.slice(0, 3),
+    ...passIdxs.slice(-2),
+  ]);
+  const elidedCount = passIdxs.length - keepSet.size;
+  const out: string[] = [];
+  let insertedMarker = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (PASSING_TEST_LINE_RE.test(lines[i]!)) {
+      if (keepSet.has(i)) {
+        out.push(lines[i]!);
+      } else if (!insertedMarker) {
+        out.push(`… [${elidedCount} passing test lines elided — full log in last:edit] …`);
+        insertedMarker = true;
+      }
+    } else {
+      out.push(lines[i]!);
+    }
+  }
+  return out.join("\n");
+}
+
 export function boundVerifyOutput(output: string, ok: boolean): string {
+  if (ok) {
+    const folded = foldAllGreenPassingLines(output);
+    if (folded.length <= VERIFY_REPLY_HEAD + VERIFY_REPLY_TAIL) return folded;
+    return `${sliceUtf16Safe(folded, 0, VERIFY_REPLY_HEAD)}\n...[verify middle omitted]...\n${sliceUtf16Safe(folded, -VERIFY_REPLY_TAIL)}`;
+  }
   if (output.length <= VERIFY_REPLY_HEAD + VERIFY_REPLY_TAIL) return output;
   if (!ok) {
     const lines = output.split("\n");

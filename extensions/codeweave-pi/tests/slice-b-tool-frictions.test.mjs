@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { registerGrepTool } from "../src/tools/grep.ts";
 import { registerWriteTool } from "../src/tools/write.ts";
 import { registerEditTool } from "../src/tools/edit.ts";
+import { boundVerifyOutput } from "../src/tools/edit.ts";
 import { registerReadTool } from "../src/tools/read.ts";
 import { registerRefsTool } from "../src/tools/refs.ts";
 import { registerLspValidateTool } from "../src/tools/lsp-validate.ts";
@@ -725,4 +726,25 @@ test("2e. REPLACE MATCH refuses multi-line block duplication when '-' is omitted
   });
   assert.equal(okRes.details.status, "success", okRes.text);
   assert.match(readFileSync(testFile, "utf8"), /const a = 2/);
+});
+
+test("3f. Cycle 5 lossless reuse: boundVerifyOutput folds >10 all-green passing test lines while keeping warnings and failures 100% raw", () => {
+  const greenLines = [
+    ...Array.from({ length: 25 }, (_, i) => `✔ case_${i + 1} passes (${i + 1}ms)`),
+    "ℹ tests 25",
+    "ℹ pass 25",
+    "ℹ fail 0",
+  ].join("\n");
+  const folded = boundVerifyOutput(greenLines, true);
+  assert.match(folded, /20 passing test lines elided/);
+  assert.match(folded, /ℹ pass 25/);
+  assert.ok(folded.length < greenLines.length * 0.55);
+
+  // Any warning keeps 100% of lines verbatim even when ok === true
+  const withWarn = `${greenLines}\nWARNING: deprecated option used`;
+  assert.equal(boundVerifyOutput(withWarn, true), withWarn);
+
+  // Failures never elide passing lines via all-green folder
+  const failedOut = `${greenLines}\n✖ broken_case failed`;
+  assert.equal(boundVerifyOutput(failedOut, false).includes("passing test lines elided"), false);
 });
