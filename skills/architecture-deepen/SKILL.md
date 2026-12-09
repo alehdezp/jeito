@@ -18,6 +18,10 @@ Before writing a patch or refactor, inspect the real owners (`refs("path:Sym")`,
 
 - **Deep modules over tiny-wrapper fragmentation:** A small, self-evident interface hiding real domain complexity beats 10 seven-line pass-through helpers forwarding identical arguments. Never shatter a cohesive function into shallow single-caller wrappers just to lower per-function line counts.
 - **Capability-monotonic deletion:** Separate **protected surface** (UI controls, CSS tokens, public contracts, locks, rate limits, `timer.unref()`, `If-Match`) from **accidental internal plumbing** (pass-through wrappers, boolean flag bags, duplicate walkers). Delete accidental plumbing; never drop user-visible capabilities or safety guards.
+- **Codebase & Instruction De-Bloating (Defeating Additive Cowardice):** Models default to keeping old layers, compatibility shims, unused flags, and duplicate docs "just in case." When asked to optimize, simplify, or remove bloat:
+  1. **Prove live reachability first:** Use `refs`, `grep`, `git log`, and existing tests (or a cold agent file-walk for instruction trees) to separate actually-used contracts from dead/redundant layers.
+  2. **Lock real behavioral promises before cutting:** Ensure black-box behavioral tests cover the real user/caller contract (without mocking internal helpers you are about to delete).
+  3. **Delete decisively in one coherent pass:** Collapse pass-through adapters, merge duplicate authorities into one clear owner, and delete dead flags/helpers/docs completely instead of settling for timid 10-line cosmetic tidy-ups.
 ## 3. 2-way dialectical CoW contrast (`subagent` / `tx.fork`)
 
 On consequential module boundaries, do not settle for your first clean-looking design. Run a **2-way dialectical contrast** (parallel read-only subagents via `subagent` in Herdr Pi or `mcp__t3-code__delegate_task` in T3 Code — never async Herdr wakeups inside T3 — or `tx.fork` CoW shootout):
