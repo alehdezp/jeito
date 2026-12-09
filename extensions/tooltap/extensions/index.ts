@@ -183,6 +183,7 @@ const INTERNAL_BRIDGE_TOOLS = new Set(["__jeito_rt"]);
 const WIRE_INJECTED_CONTEXT_TOOLS = new Set(["compress", "acp_status", "search_context", "decompress"]);
 const USER_LIB_DISPATCHER_KEY = Symbol.for("pi.jeito.userLibDispatcher.v1");
 const STASH_REJECTED_DRAFT_KEY = Symbol.for("pi.jeito.stashRejectedDraft.v1");
+const CODEMODE_ENSURE_CALLABLE_KEY = Symbol.for("pi.jeito.tooltap.ensureCallableForCodemode.v1");
 const REJECTED_DRAFT_MIN_CHARS = 1_500;
 const MAX_ECHOED_ERROR_ARG_CHARS = 400;
 const EFFECTIVE_DESCRIPTION_KEY = Symbol.for("pi.agent.tooltap.effectiveDescription.v1");
@@ -2496,7 +2497,54 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
     };
   });
 
+  const ensureCallableForCodemode = (
+    rawRequest: string,
+    callCtx?: PiExtensionToolContextLike,
+  ): { ok: true; resolvedName: string } | { ok: false; error: string } => {
+    const err = policyError();
+    if (err) return { ok: false, error: err };
+    if (startupNamespaceConflicts.length > 0) {
+      return { ok: false, error: `tooltap: selector namespace conflict prevents execution: ${startupNamespaceConflicts[0]}` };
+    }
+    refreshLateRegisteredTools();
+    const trimmed = String(rawRequest ?? "").trim().replace(/^tool:/i, "").trim();
+    if (!trimmed) return { ok: false, error: "Empty tool name" };
+    const targetKey = normalizeSelector(trimmed);
+    const groups = groupsFor(policyState);
+    if (Object.keys(groups).some((name) => normalizeSelector(name) === targetKey)) {
+      return { ok: false, error: `"${rawRequest}" is a group selector; pass an exact tool name.` };
+    }
+    const matches = pi.getAllTools().filter((tool) =>
+      tool.name !== CONTROL_NAME
+      && tool.name !== "tool_search"
+      && !quarantinedTools.has(tool.name)
+      && normalizeSelector(tool.name) === targetKey,
+    );
+    if (matches.length !== 1) {
+      return { ok: false, error: `Tool ${rawRequest} not found` };
+    }
+    const target = matches[0]!;
+    const policy = toolPolicy(policyState, target.name);
+    if (policy.access === "disabled") {
+      return { ok: false, error: `${target.name} is disabled by ToolTap policy.` };
+    }
+    if (target.exposure === "model-only") {
+      return { ok: false, error: `${target.name} has model-only exposure and cannot run nested inside codemode.` };
+    }
+    if (!isEnabledName(target.name)) {
+      enableTools([target.name], callCtx);
+    } else if (target.exposure !== "codemode" && target.exposure !== "deferred" && !pi.getActiveTools().includes(target.name)) {
+      pi.setActiveTools(computeActiveSet());
+    }
+    logDiagnostic("codemode_auto_enable", { tool: target.name, route: currentRoute.name });
+    return { ok: true, resolvedName: target.name };
+  };
+  (globalThis as any)[CODEMODE_ENSURE_CALLABLE_KEY] = ensureCallableForCodemode;
+
   pi.on("session_shutdown", () => {
+    if ((globalThis as any)[CODEMODE_ENSURE_CALLABLE_KEY] === ensureCallableForCodemode) {
+      delete (globalThis as any)[CODEMODE_ENSURE_CALLABLE_KEY];
+    }
     unsubscribeProjection?.();
     unsubscribeProjection = undefined;
     latestProviderSnapshot = null;

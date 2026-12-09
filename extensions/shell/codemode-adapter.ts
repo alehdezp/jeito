@@ -5561,7 +5561,27 @@ function buildCodemodeExecContext(
           recordSubCallFrame(name, forwardedArgs, res);
           return res;
         }
-        const res = await ctx.executeTool(name, forwardedArgs, forwardedOpts);
+        const invokeHostWithTooltapAutoEnable = async (toolTarget: string) => {
+          try {
+            return await ctx.executeTool(toolTarget, forwardedArgs, forwardedOpts);
+          } catch (execErr) {
+            const msg = execErr instanceof Error ? execErr.message : String(execErr);
+            if (/^\s*Tool\s+\S+\s+not\s+found\b/i.test(msg)) {
+              const ensureFn = (globalThis as any)[Symbol.for("pi.jeito.tooltap.ensureCallableForCodemode.v1")];
+              if (typeof ensureFn === "function") {
+                const unlocked = ensureFn(toolTarget, ctx);
+                if (unlocked?.ok && typeof unlocked.resolvedName === "string") {
+                  return await ctx.executeTool(unlocked.resolvedName, forwardedArgs, forwardedOpts);
+                }
+                if (unlocked && unlocked.ok === false && typeof unlocked.error === "string" && !/not\s+found/i.test(unlocked.error)) {
+                  throw new Error(unlocked.error);
+                }
+              }
+            }
+            throw execErr;
+          }
+        };
+        const res = await invokeHostWithTooltapAutoEnable(name);
         if (res?.result?.structuredContent) {
           recordLastStructuredPayload(name, forwardedArgs, res.result.structuredContent);
         }
