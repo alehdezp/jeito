@@ -3,3 +3,6 @@
 {"attemptId":"att-mxf4hzun","ts":"2026-12-08T19:59:37.919Z","candidateSha":"8487708","hypothesisId":"EXP-008c-ASYMMETRIC-3XHIGH-COUNCIL","tasks":["GF-02-cofounder"],"negativeControls":[]}
 {"attemptId":"att-mxf6yjjl","ts":"2026-12-08T21:08:29.169Z","candidateSha":"a9a5c5d","hypothesisId":"PROOF1-GF03-MACOS-CALL-COPILOT","tasks":["GF-03-cofounder"],"negativeControls":[]}
 {"attemptId":"att-mxf79y3f","ts":"2026-12-08T21:17:21.243Z","candidateSha":"a9a5c5d","hypothesisId":"PROOF2-SCALE2500-OPEN-SEO","tasks":["SCALE2500-cofounder","SCALE2500-execution"],"negativeControls":[]}
+{"attemptId":"att-mxfaa5rz","ts":"2026-12-08T22:41:30.047Z","candidateSha":"44824e6","hypothesisId":"FOUNDER01-REAL-MARATHON","tasks":["FOUNDER01-cofounder","FOUNDER01-postcompact-execution"],"negativeControls":[]}
+{"attemptId":"att-mxfu1q5y","ts":"2026-12-09T07:54:48.886Z","candidateSha":"47b7618","hypothesisId":"EXP-014","tasks":["POLYGLOT-01"],"negativeControls":[]}
+{"attemptId":"att-mxfuv1wn","ts":"2026-12-09T08:17:37.127Z","candidateSha":"0b98839","hypothesisId":"EXP-015","tasks":["CLARIFY-TEAM-01"],"negativeControls":[]}
