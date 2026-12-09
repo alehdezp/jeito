@@ -520,6 +520,13 @@ test("EXP-020: head-to-head council collision, loud cross-family fallback, hash-
     const treeWithBets = executeIntentTree({}, mockCtx, store);
     assert.equal(treeWithBets.activeBets.length, 1);
     assert.equal(treeWithBets.activeBets[0].defaultRejected, "Flat $19/mo server-streamed Whisper/Realtime WebSocket SaaS");
+
+    // 6. EXP-028: buildEgoWrapperScript includes 0-scroll fixed-bar unreachable-occlusion math & SSE networkidle timeout hint
+    const { buildEgoWrapperScript } = await import("./codemode-ego.ts");
+    const egoWrapper = buildEgoWrapperScript("return 1;", { space: "default", pageLabel: "main", screenshot: false });
+    assert.match(egoWrapper, /isTransientScrollableBarOverlap/);
+    assert.match(egoWrapper, /unreachableAtMaxScroll/);
+    assert.match(egoWrapper, /EventSource\/SSE or WebSocket streams/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
