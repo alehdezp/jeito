@@ -127,15 +127,33 @@ export function registerLspValidateTool(pi: ExtensionAPI): void {
           const auto = discoverGitModifiedLspFiles(effectiveCwd);
           if (auto.isGitRepo) {
             if (auto.files.length > 0) {
-              const { importers, totalImporters } = await discoverDirectWorkspaceImporters(effectiveCwd, auto.files, signal);
-              paths = [...auto.files, ...importers];
+              const canonRoot = canonicalExistingPath(effectiveCwd);
+              const sessionAuthored = snapshots
+                .listSessionAuthored(resolveSeenSessionId(ctx))
+                .filter(p =>
+                  (p === canonRoot || p.startsWith(`${canonRoot}/`))
+                  && AUTO_LSP_EXT_RE.test(p)
+                  && existsSync(p)
+                  && !isSecretWorkspacePath(p),
+                );
+              const useSessionScope = sessionAuthored.length > 0;
+              const primaryFiles = useSessionScope ? sessionAuthored : auto.files;
+              const skippedOutsideSession = useSessionScope
+                ? auto.files.filter(f => !sessionAuthored.includes(f)).length
+                : 0;
+              const { importers, totalImporters } = await discoverDirectWorkspaceImporters(effectiveCwd, primaryFiles, signal);
+              paths = [...primaryFiles, ...importers];
               const omittedImporters = Math.max(0, totalImporters - importers.length);
+              const scopeTag = useSessionScope ? "session-authored" : "git-modified";
+              const outsideNote = skippedOutsideSession > 0
+                ? ` (skipped ${skippedOutsideSession} outside-session dirty git file(s) — pass explicit paths to check all)`
+                : "";
               normalizations.push(
                 importers.length > 0
                   ? (omittedImporters > 0
-                      ? `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py/.rs/.go file(s) + ${importers.length}/${totalImporters} direct 1-hop importers checked; ${omittedImporters} omitted`
-                      : `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py/.rs/.go file(s) + ${importers.length} direct 1-hop importer(s)`)
-                  : `auto-discovered ${auto.files.length} git-modified .ts/.tsx/.py/.rs/.go file(s)`,
+                      ? `auto-discovered ${primaryFiles.length} ${scopeTag} .ts/.tsx/.py/.rs/.go file(s) + ${importers.length}/${totalImporters} direct 1-hop importers checked; ${omittedImporters} omitted${outsideNote}`
+                      : `auto-discovered ${primaryFiles.length} ${scopeTag} .ts/.tsx/.py/.rs/.go file(s) + ${importers.length} direct 1-hop importer(s)${outsideNote}`)
+                  : `auto-discovered ${primaryFiles.length} ${scopeTag} .ts/.tsx/.py/.rs/.go file(s)${outsideNote}`,
               );
             } else if (rawParams?.paths === undefined || (Array.isArray(rawParams?.paths) && rawParams.paths.length === 0)) {
               const emptyText = "LSP validation: 0 modified or untracked .ts/.tsx/.mts/.cts/.py/.rs/.go files found via git status.";

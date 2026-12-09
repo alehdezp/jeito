@@ -18,7 +18,7 @@ import { formatHeader } from "./read-renderer.ts";
 import { computeDigest, computeTag, type Snapshot, type SnapshotBlock, snapshots } from "./snapshot-store.ts";
 import { extractBlockSymbolInfo, matchSymbolInBlocks, resolveStructuralBlocks, structuralLanguage, type SyntaxDiagnostic } from "./structural-block-resolver.ts";
 import { assertTextLike, detectLineEnding, joinLogicalLines, normalizeToLF, restoreLineEndings, splitLogicalLines, stripBom } from "./text-normalize.ts";
-import { isWarm, primaryServerId, syncWarmDocuments, type LspDiagnostic } from "./lsp-client.ts";
+import { getLspLifecycleForFile, isWarm, primaryServerId, syncWarmDocuments, type LspDiagnostic } from "./lsp-client.ts";
 import { computeSignatureCascade, diffExportedSignatures, extractNewWarmLspErrors, type WarmLspConsumerError } from "./signature-cascade.ts";
 import { peekWarmDiagnostics, queryWarmCodeActions, validateLspPaths, type LspFileResult, type LspValidationResult } from "./lsp-validation.ts";
 import { callAnalysisNavigation } from "./pi-nav-native.ts";
@@ -41,6 +41,7 @@ import {
 } from "./parked-patch-store.ts";
 import { expandAstRelationalPatch } from "./ast-relational-edit.ts";
 const WARM_LSP_DEADLINE_MS = 500;
+const TURN_SCOPED_COLD_LSP_DEADLINE_MS = 1_500;
 const QUICKFIX_DEADLINE_MS = 250;
 const IMPACT_HINT_DEADLINE_MS = 120;
 const GIT_COCHANGE_TTL_MS = 60_000;
@@ -319,6 +320,34 @@ export function isLspWarmForPath(cwd: string, filePath: string): boolean {
   const serverId = primaryServerId(filePath);
   if (!serverId) return false;
   return isWarm(dirname(filePath), serverId) || isWarm(cwd, serverId);
+}
+
+function selectAutoInlineLspTargets(
+  prepared: ReadonlyArray<PreparedSection>,
+  fileOutcomes: ReadonlyArray<FileOutcome>,
+  cwd: string,
+  explicitIsWarm: ((cwd: string, filePath: string) => boolean) | undefined,
+  isWarmFn: (cwd: string, filePath: string) => boolean,
+): { items: PreparedSection[]; deadlineMs: number } {
+  const items: PreparedSection[] = [];
+  let anyColdTurnScoped = false;
+  for (const item of prepared) {
+    if (item.section.checkLsp || item.operation === "delete") continue;
+    if (!fileOutcomes.some(file => file.item === item && file.status === "landed")) continue;
+    const target = item.destinationPath ?? item.absolutePath;
+    if (isWarmFn(cwd, target)) {
+      items.push(item);
+      continue;
+    }
+    if (explicitIsWarm === undefined && getLspLifecycleForFile(target, cwd) === "turn-scoped") {
+      anyColdTurnScoped = true;
+      items.push(item);
+    }
+  }
+  return {
+    items,
+    deadlineMs: anyColdTurnScoped ? TURN_SCOPED_COLD_LSP_DEADLINE_MS : WARM_LSP_DEADLINE_MS,
+  };
 }
 
 export async function applyPatch(params: {
@@ -767,16 +796,11 @@ export async function applyPatch(params: {
     }
   }
 
-  // Automatic inline warm LSP: when a server is ALREADY warm (zero cold-spawn
-  // penalty), run a tight <=500ms check on landed code files (+ up to 3 warm 1-hop prod importers
-  // when an exported declaration changed) and surface strictly newly introduced errors inline.
+  // Automatic inline LSP: check landed code files whenever their server is already warm
+  // OR uses a fast turn-scoped native backend (tsrs / ty / pyrefly / zls) that boots inline.
   let warmLspConsumerErrors: WarmLspConsumerError[] = [];
-  const warmAutoItems = prepared.filter(item =>
-    !item.section.checkLsp
-    && item.operation !== "delete"
-    && fileOutcomes.some(file => file.item === item && file.status === "landed")
-    && isWarmFn(params.cwd, item.destinationPath ?? item.absolutePath),
-  );
+  const autoInline = selectAutoInlineLspTargets(prepared, fileOutcomes, params.cwd, params.isLspWarm, isWarmFn);
+  const warmAutoItems = autoInline.items;
   if (warmAutoItems.length > 0 && !params.signal?.aborted) {
     try {
       const editedPaths = [...new Set(warmAutoItems.map(item => item.destinationPath ?? item.absolutePath))];
@@ -790,7 +814,7 @@ export async function applyPatch(params: {
         }
       }
       const allWarmPaths = [...editedPaths, ...importerPaths];
-      const lsp = await (params.lspValidator ?? validateLspPaths)({ cwd: params.cwd, root: params.cwd, paths: allWarmPaths, signal: params.signal, deadlineMs: WARM_LSP_DEADLINE_MS });
+      const lsp = await (params.lspValidator ?? validateLspPaths)({ cwd: params.cwd, root: params.cwd, paths: allWarmPaths, signal: params.signal, deadlineMs: autoInline.deadlineMs });
       for (const path of editedPaths) {
         const file = lsp.files.find(result => result.path === path);
         const item = warmAutoItems.find(candidate => (candidate.destinationPath ?? candidate.absolutePath) === path)!;
@@ -2430,7 +2454,7 @@ async function prepareSection(
     if (liveTag !== section.tag) {
       throw mismatchError(display, section, liveTag, beforeNormalized, Boolean(stored), "whole-file operations require the exact current hash");
     }
-    const existing = reearned(snapshots.byContent(canonicalPath, beforeNormalized), canonicalPath, recoverAuthority);
+    const existing = reearned(snapshots.byContent(canonicalPath, beforeNormalized) ?? snapshots.restore(canonicalPath, beforeNormalized), canonicalPath, recoverAuthority);
     let destinationPath: string | undefined;
     let destinationDisplay: string | undefined;
     if (section.fileOperation.kind === "move_file") {

@@ -6,7 +6,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node
 import { expandGlobFiles, hasGlobPattern, walkFiles } from "./walk.ts";
 import { expandTilde } from "./path-resolve.ts";
 import { type HarnessEnvelope } from "./harness-result.ts";
-import { isUnconfiguredTypeScriptProject, isWarm, onLspIdleShutdown, peekWarmFileDiagnostics, primaryServerId, queryWarmCodeActions as queryWarmCodeActionsClient, resolveLspProjectRoot, type LspDiagnostic } from "./lsp-client.ts";
+import { getLspLifecycleForFile, isUnconfiguredTypeScriptProject, isWarm, onLspIdleShutdown, peekWarmFileDiagnostics, primaryServerId, queryWarmCodeActions as queryWarmCodeActionsClient, resolveLspProjectRoot, type LspDiagnostic } from "./lsp-client.ts";
 export interface LspFileResult {
   path: string;
   status: "diagnostics" | "clean" | "error" | "unconfirmed" | "unsupported" | "unavailable" | "skipped";
@@ -407,6 +407,9 @@ export function prewarmLspForFile(
   if (!serverId || HEAVY_PREWARM_SERVER_IDS.has(serverId) || !FAST_PREWARM_SERVER_IDS.has(serverId)) return;
   const resolvedRoot = resolve(root);
   if (serverId === "typescript" && isUnconfiguredTypeScriptProject(filePath, resolvedRoot)) return;
+  // Turn-scoped fast native LSPs (tsrs / ty / pyrefly / zls) cold-start directly on first edit();
+  // skip speculative read()-time prewarm so read-only/scouting/planning turns stay at 0 MB.
+  if (!forceEnable && getLspLifecycleForFile(filePath, resolvedRoot) === "turn-scoped") return;
   const lspResolved = resolveLspProjectRoot(filePath, resolvedRoot);
   if (!lspResolved) return;
   const dedupeRoot = lspResolved.root;

@@ -3537,6 +3537,7 @@ export interface V8ReplEvalResponse {
   reuseHint?: string;
   worldState?: V8WorldState;
   nonZeroShellCalls?: Array<{ cmd: string; exitCode: number }>;
+  canSuspendLosslessly?: boolean;
 }
 
 export class V8ReplEngine {
@@ -5501,8 +5502,10 @@ export class V8ReplEngine {
     return true;
   }
 
-  private persistHeapSnapshotToDisk(bindings: Map<string, unknown>): void {
-    if (!this.sessionDir || this.readOnly) return;
+  private persistHeapSnapshotToDisk(bindings: Map<string, unknown>): { persisted: boolean; allBindingsRepresented: boolean } {
+    if (!this.sessionDir || this.readOnly) {
+      return { persisted: false, allBindingsRepresented: this.heapBindings.size === 0 };
+    }
     try {
       const entries: Array<{
         name: string;
@@ -5512,6 +5515,7 @@ export class V8ReplEngine {
         definingRunId: string;
         definingCwd: string;
       }> = [];
+      const persistedNames = new Set<string>();
       let totalBytes = 0;
       for (const [name, val] of bindings.entries()) {
         try {
@@ -5525,10 +5529,13 @@ export class V8ReplEngine {
           const redacted = redactSecretsValue(val);
           const serialized = JSON.stringify(redacted);
           if (!serialized) continue;
+          const rawSerialized = JSON.stringify(val);
+          if (rawSerialized !== serialized) continue;
           const itemBytes = Buffer.byteLength(serialized, "utf8");
           if (itemBytes > V8_HEAP_SNAPSHOT_MAX_ITEM_BYTES) continue;
           if (totalBytes + itemBytes > V8_HEAP_SNAPSHOT_MAX_TOTAL_BYTES) continue;
           totalBytes += itemBytes;
+          persistedNames.add(name);
           entries.push({
             name,
             value: JSON.parse(serialized),
@@ -5547,7 +5554,17 @@ export class V8ReplEngine {
       const payload = JSON.stringify({ version: 1, savedAt: Date.now(), entries });
       REAL_FS.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
       REAL_FS.renameSync(tmp, dest);
-    } catch {}
+      let allRepresented = true;
+      for (const name of this.heapBindings.keys()) {
+        if (!persistedNames.has(name)) {
+          allRepresented = false;
+          break;
+        }
+      }
+      return { persisted: true, allBindingsRepresented: allRepresented };
+    } catch {
+      return { persisted: false, allBindingsRepresented: false };
+    }
   }
 
   private hydrateHeapSnapshotFromDisk(): void {
@@ -6855,6 +6872,7 @@ export class V8ReplEngine {
       const heapUpdatedNames: string[] = [];
       let reuseHint: string | undefined;
       let afterBindingsSnapshot: Map<string, unknown> | undefined;
+      let heapBindingsHydratable = false;
       if (alsCtx.wsLoadedNames && alsCtx.wsLoadedNames.size > 0) {
         for (const wsName of alsCtx.wsLoadedNames) heapUpdatedNames.push(wsName);
       }
@@ -6919,7 +6937,8 @@ export class V8ReplEngine {
             });
           }
         }
-        this.persistHeapSnapshotToDisk(afterBindings);
+        const snapState = this.persistHeapSnapshotToDisk(afterBindings);
+        heapBindingsHydratable = snapState.allBindingsRepresented;
       }
       const heapHydratedNames = !this.hydrationNoticeEmitted && this.pendingHydratedHeapNames.length > 0
         ? this.pendingHydratedHeapNames.splice(0, this.pendingHydratedHeapNames.length)
@@ -6934,6 +6953,12 @@ export class V8ReplEngine {
       }
       const memory = this.getMemoryStats();
       const worldState = !isolated ? this.collectWorldState(afterBindingsSnapshot) : undefined;
+      const uncommittedPatchCount = worldState?.uncommittedPatches?.length ?? 0;
+      const canSuspendLosslessly = !isolated
+        && this.activeMainEvals <= 1
+        && (this.heapBindings.size === 0 || heapBindingsHydratable)
+        && this.latestTraceResult === null
+        && uncommittedPatchCount === 0;
       return {
         ok: true,
         value: safeValue,
@@ -6941,6 +6966,7 @@ export class V8ReplEngine {
         isolated,
         durationMs: Math.round((performance.now() - startedAt) * 100) / 100,
         memory,
+        canSuspendLosslessly,
         ...(memory.softLimitExceeded ? { memoryWarning: `REPL worker RSS (${memory.rssMB} MB) exceeded soft limit (${memory.softLimitMB} MB); consider reset().` } : {}),
         ...(staleNotices.length > 0 ? { staleNotices } : {}),
         ...(heapManifest ? { heapManifest } : {}),

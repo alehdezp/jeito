@@ -294,11 +294,31 @@ function checkCliAndOptional(env = process.env) {
   if (/pi-herdr-agents/i.test(settingsText)) companions.push("pi-herdr-agents");
   if (existsSync(join(agentDir, "skills", "egm-review", "SKILL.md"))) companions.push("egm-review");
 
+  const findLspBin = (name) => findOnPath(name, env) || (existsSync(join(homedir(), ".local", "bin", name)) ? join(homedir(), ".local", "bin", name) : null);
+  const hasTsrs = Boolean(findLspBin("tsrs"));
+  const hasTy = Boolean(findLspBin("ty"));
+  const hasTsls = Boolean(findLspBin("typescript-language-server"));
+  const hasPyright = Boolean(findLspBin("pyright-langserver"));
+  const nativeLspFound = [...(hasTsrs ? ["tsrs (TS)"] : []), ...(hasTy ? ["ty (Python)"] : [])];
+  const nativeLspHints = [
+    ...(!hasTsrs ? ["npm i -g tsrs"] : []),
+    ...(!hasTy ? ["uv tool install ty"] : []),
+  ];
+  const fallbackLspFound = [...(hasTsls ? ["typescript-language-server"] : []), ...(hasPyright ? ["pyright-langserver"] : [])];
+
   return [
     {
       id: "cli-tools",
       status: cliMissing.includes("git") ? "warn" : "ok",
       summary: `found: ${cliFound.join(", ") || "none"}${cliMissing.length ? ` · missing (optional): ${cliMissing.join(", ")}` : ""}`,
+    },
+    {
+      id: "native-lsp",
+      status: hasTsrs && hasTy ? "ok" : "opt",
+      summary: nativeLspFound.length
+        ? `native Rust LSPs: ${nativeLspFound.join(", ")}${fallbackLspFound.length ? ` · fallbacks: ${fallbackLspFound.join(", ")}` : ""}`
+        : `using fallback LSPs (${fallbackLspFound.join(", ") || "none"}) — install native Rust LSPs for 10x speed & 3-6x less RAM`,
+      ...(nativeLspHints.length ? { hint: `Optional fast native LSPs: ${nativeLspHints.join(" && ")}` } : {}),
     },
     {
       id: "s1-classifier",

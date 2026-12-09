@@ -46,6 +46,7 @@ export class SnapshotStore {
   #maxVersionsPerPath: number;
   #maxPaths: number;
   #maxBytes: number;
+  #maxAuthorityBytes: number;
   // Text is expensive; evicting it must not discard the authority earned by
   // delivered rows. Compact receipts share the existing byte budget, no disk.
   // Tiny non-evicted ledger of ellipsis-clipped line numbers per (path, digest) so
@@ -62,10 +63,11 @@ export class SnapshotStore {
   // unseen-line re-read tax on self-authored files.
   #sessionAuthored = new Map<string, Set<string>>();
 
-  constructor(options: { maxVersionsPerPath?: number; maxPaths?: number; maxBytes?: number } = {}) {
-    this.#maxVersionsPerPath = options.maxVersionsPerPath ?? 8;
+  constructor(options: { maxVersionsPerPath?: number; maxPaths?: number; maxBytes?: number; maxAuthorityBytes?: number } = {}) {
+    this.#maxVersionsPerPath = options.maxVersionsPerPath ?? 3;
     this.#maxPaths = options.maxPaths ?? 200;
     this.#maxBytes = options.maxBytes ?? snapshotByteLimit();
+    this.#maxAuthorityBytes = options.maxAuthorityBytes ?? Math.min(this.#maxBytes, 16 * 1024 * 1024);
   }
 
   record(
@@ -178,7 +180,7 @@ export class SnapshotStore {
     this.#authority.delete(key);
     this.#authority.set(key, encoded);
     this.#authorityBytes += Buffer.byteLength(key) + Buffer.byteLength(encoded);
-    while (this.#authorityBytes > this.#maxBytes && this.#authority.size) {
+    while (this.#authorityBytes > this.#maxAuthorityBytes && this.#authority.size) {
       const oldest = this.#authority.keys().next().value!;
       this.#authorityBytes -= Buffer.byteLength(oldest) + Buffer.byteLength(this.#authority.get(oldest)!);
       this.#authority.delete(oldest);
@@ -314,7 +316,7 @@ export class SnapshotStore {
   }
 
   totalBytes(): number {
-    let total = this.#authorityBytes;
+    let total = 0;
     for (const history of this.#versions.values()) for (const snapshot of history) total += snapshot.byteLength ?? Buffer.byteLength(snapshot.text, "utf8");
     return total;
   }
@@ -414,8 +416,8 @@ function mergeBlocks(snapshot: Snapshot, blocks: Iterable<SnapshotBlock> | undef
 
 function snapshotByteLimit(): number {
   const raw = String(process.env.PI_NAV_SNAPSHOT_MAX_BYTES ?? "").trim();
-  const value = raw ? Number(raw) : 128 * 1024 * 1024;
-  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 128 * 1024 * 1024;
+  const value = raw ? Number(raw) : 32 * 1024 * 1024;
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 32 * 1024 * 1024;
 }
 
 export const snapshots = new SnapshotStore();

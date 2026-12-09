@@ -942,6 +942,22 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
   const activeToolsCalls = new Map<string, { request?: string; agentName?: string; innerRecorded: Set<string> }>();
   let activeSessionKey: string | undefined;
   const activeV8Repls = new Map<string, V8ReplClient>();
+  const preHibernateHooksKey = Symbol.for("pi.jeito.preHibernateHooks.v1");
+  const disposeActiveV8Repls = async () => {
+    if (activeV8Repls.size === 0) return;
+    const toClose = [...activeV8Repls.values()];
+    activeV8Repls.clear();
+    await Promise.all(toClose.map((c) => c.dispose().catch(() => {})));
+  };
+  (() => {
+    const g = globalThis as Record<symbol, unknown>;
+    let hooks = g[preHibernateHooksKey] as Set<() => void | Promise<void>> | undefined;
+    if (!(hooks instanceof Set)) {
+      hooks = new Set();
+      g[preHibernateHooksKey] = hooks;
+    }
+    hooks.add(disposeActiveV8Repls);
+  })();
   let bashFrameSeq = 0;
   const sessionFreshTags = new Map<string, string>();
   const announcedSavedToolsCwds = new Set<string>();
@@ -2477,6 +2493,8 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
     },
   });
   pi.on("session_shutdown", async () => {
+    const hooks = (globalThis as Record<symbol, unknown>)[preHibernateHooksKey];
+    if (hooks instanceof Set) hooks.delete(disposeActiveV8Repls);
     if (activeSessionKey) {
       try { closeEvidenceStore(activeSessionKey); } catch {}
       try { cleanupSessionLabs(activeSessionKey); } catch {}

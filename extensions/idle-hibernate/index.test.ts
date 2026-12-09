@@ -209,6 +209,7 @@ test("compiled pi-sup preserves --model, --thinking, and -e flags on wake while 
         "--session=/tmp/other.jsonl",
         "-c",
         "--resume",
+        "initial prompt that must not replay",
       ],
       { encoding: "utf8" },
     );
@@ -252,5 +253,72 @@ test("compiled pi-sup preserves --model, --thinking, and -e flags on wake while 
     ]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("idle-hibernate persists unsent editor draft on hibernate, merges non-destructively on wake, and swallows one leading Enter within 250ms", async () => {
+  resetGlobals();
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "jeito-draft-hib-"));
+  const sessFile = path.join(stateDir, "sess.jsonl");
+  fs.writeFileSync(sessFile, "{\"type\":\"message\"}\n", "utf8");
+  try {
+    let editorText = "draft prompt text";
+    let shutdownCalled = false;
+    const handlers = new Map<string, Array<(...args: any[]) => any>>();
+    const cmdHandlers = new Map<string, any>();
+    let inputHandler: ((chunk?: string) => any) | undefined;
+    const fakeCtx = {
+      mode: "tui",
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+      ui: {
+        getEditorText: () => editorText,
+        setEditorText: (v: string) => { editorText = v; },
+        onTerminalInput: (fn: (chunk?: string) => any) => { inputHandler = fn; return () => {}; },
+        notify() {},
+      },
+      sessionManager: {
+        getSessionFile: () => sessFile,
+        getEntries: () => [{ type: "message" }],
+      },
+      shutdown: () => { shutdownCalled = true; },
+    };
+
+    const { default: idleHibernate } = await import("./index.ts");
+    idleHibernate({
+      on(event: string, fn: any) { const arr = handlers.get(event) ?? []; arr.push(fn); handlers.set(event, arr); },
+      registerCommand(name: string, def: any) { cmdHandlers.set(name, def); },
+    } as any, {
+      stateDir,
+      ppid: 424242,
+      env: {
+        PI_HIBERNATE_SUPERVISOR_PID: "424242",
+        HERDR_ENV: "1",
+        HERDR_SOCKET_PATH: "/tmp/herdr.sock",
+        HERDR_PANE_ID: "pane-draft-1",
+        PI_HIBERNATE_IDLE_MS: "10000",
+        PI_HIBERNATE_DRAFT_IDLE_MS: "5000",
+      },
+      herdrRequest: async (method: string) => {
+        if (method === "pane.get") return { pane: { focused: false, agent_status: "idle" } } as any;
+        if (method === "pane.read") return { read: { text: "screen" } } as any;
+        return null;
+      },
+    });
+    for (const fn of handlers.get("session_start") ?? []) await fn({}, fakeCtx);
+    await cmdHandlers.get("hibernate").handler("", fakeCtx);
+    assert.equal(shutdownCalled, true);
+    const draftPath = path.join(stateDir, "424242.draft");
+    assert.equal(fs.existsSync(draftPath), true, "draft file must be persisted before shutdown");
+
+    // Simulate wake where user already typed a suffix "!" before session_start fired:
+    editorText = "!";
+    for (const fn of handlers.get("session_start") ?? []) await fn({}, fakeCtx);
+    assert.equal(editorText, "draft prompt text!", "draft must merge non-destructively ahead of wake keystroke");
+    assert.equal(fs.existsSync(draftPath), false, "draft file must be unlinked after restore");
+    assert.deepEqual(inputHandler?.("\r"), { consume: true }, "first bare CR within 250ms must be swallowed");
+    assert.equal(inputHandler?.("\r"), undefined, "second CR must pass through normally");
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });

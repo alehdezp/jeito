@@ -1038,7 +1038,16 @@ export async function callPiNav({
     canonicalRoot = realpathSync.native(root);
     const existing = state.roots.get(canonicalRoot);
     rootState = existing ?? { session: new addon.PiNavSession(canonicalRoot), tail: Promise.resolve() };
-    if (!existing) state.roots.set(canonicalRoot, rootState);
+    if (existing) {
+      // Refresh LRU recency order.
+      state.roots.delete(canonicalRoot);
+    }
+    state.roots.set(canonicalRoot, rootState);
+    while (state.roots.size > 3) {
+      const oldestKey = state.roots.keys().next().value;
+      if (!oldestKey || oldestKey === canonicalRoot) break;
+      state.roots.delete(oldestKey);
+    }
   }
   // Stateless read-only operations and background WAL graph sync run concurrently
   // on N-API AsyncTask workers behind Rust's thread-safe locks without serializing
@@ -1145,6 +1154,35 @@ async function loadAddon(): Promise<{ addon: NativeAddon; target: PiNavTarget }>
   const expectedVersion = packageVersion();
   validateBuildInfo(addon.getBuildInfo(), expectedVersion, target);
   return { addon: addon as NativeAddon, target };
+}
+
+interface NativeFileLockHandle {
+  release(): void;
+}
+
+export async function acquireKernelFileLock(
+  lockPath: string,
+  timeoutMs = 5_000,
+): Promise<{ acquired: boolean; release: () => void } | undefined> {
+  try {
+    const state = globalState();
+    state.loadPromise ??= loadAddon();
+    const { addon } = await state.loadPromise;
+    const fn = (addon as unknown as {
+      acquireFileLock?: (p: string, t?: number) => Promise<NativeFileLockHandle | null | undefined>;
+    }).acquireFileLock;
+    if (typeof fn !== "function") return undefined;
+    const handle = await fn(lockPath, timeoutMs);
+    if (!handle) return { acquired: false, release: () => {} };
+    return {
+      acquired: true,
+      release: () => {
+        try { handle.release(); } catch {}
+      },
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function packageVersion(): string {

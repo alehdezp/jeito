@@ -24,6 +24,17 @@ related: [README.md, docs/recommendations.md, skills/jeito-setup/SKILL.md, exten
 
 `codeweave-pi` ships prebuilt, path-scrubbed native `pi-nav` binaries for **macOS Apple Silicon (`darwin-arm64`)**; read its [package entrypoint](../extensions/codeweave-pi/README.md) before selecting it. On Intel macOS (`darwin-x64`) or Linux (`linux-arm64` / `linux-x64`), `npm install --omit=dev` succeeds cleanly and prints the one-line local Rust build command (`cargo` prerequisite): `npm --prefix extensions/codeweave-pi run pi-nav:build`. Its runtime dependencies are minimal (`diff`, `js-tiktoken`, `yaml`) — local BM25F `docs_search` works out of the box with zero API keys and no mandatory local GGUF model downloads.
 
+### Optional Fast Native LSPs & Multi-Agent Memory Hygiene (Recommended for All Installers)
+
+`codeweave-pi` works out of the box with standard LSPs (`typescript-language-server`, `pyright-langserver`, `gopls`, `rust-analyzer`, `clangd`, `zls`, etc., with built-in multi-agent memory & thread caps). For **10–50× faster** type-checking and **`0 MB` idle LSP RAM** between turns across parallel agents, install the optional global native Rust LSPs:
+
+```bash
+npm i -g tsrs       # native Rust TypeScript 7 LSP (auto-used on TS7-compatible repos; auto-falls back to tsserver on baseUrl/legacy TS 5)
+uv tool install ty  # Astral native Rust Python LSP (auto-used unless pyrightconfig.json is present; pyrefly is also auto-detected)
+```
+
+`node scripts/jeito-doctor.mjs` reports detected native LSPs and fallbacks. To opt out of either native backend at any time, set `JEITO_DISABLE_TSRS_LSP=1` or `JEITO_DISABLE_TY_LSP=1`. When using the portable [`bin/pi`](../bin/pi) launcher for V8 memory caps (`1536 MB` interactive / `1024 MB` subagents), `VITEST_MAX_WORKERS=2`, and `pi-sup` idle hibernation, ensure `~/.pi/agent/bin` precedes `mise`/`nvm` on `PATH` (for Fish: `fish_add_path --move --prepend --path "$HOME/.pi/agent/bin"` after `mise activate`).
+
 ## One-Prompt Agent Setup on macOS
 
 If you already use Pi, Claude Code, or Codex, paste this prompt so your agent executes the full macOS install and verification flow safely:

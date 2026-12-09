@@ -183,7 +183,7 @@ export default function idleHibernate(pi: ExtensionAPI, options: IdleHibernateOp
 
   // <0.01ms fast-exit when not running under `pi-sup` in a Herdr TUI pane:
   // registers 0 timers, 0 handlers, 0 commands, 0 tokens.
-  if (!supervisorPid || env.HERDR_ENV !== "1" || !env.HERDR_SOCKET_PATH || !paneId) {
+  if (!supervisorPid || env.HERDR_ENV !== "1" || !env.HERDR_SOCKET_PATH || !paneId || env.PI_SUBAGENT_ID || env.PI_SUBAGENT_SESSION) {
     return;
   }
 
@@ -214,7 +214,16 @@ export default function idleHibernate(pi: ExtensionAPI, options: IdleHibernateOp
     if (!isTui || env.PI_HIBERNATE === "0") return "hibernation disabled";
     if (!ctx.isIdle()) return "agent is busy";
     if (ctx.hasPendingMessages()) return "pending messages queued";
-    if (!manual && ctx.ui.getEditorText().trim().length > 0) return "unsent editor text";
+    const editorText = typeof ctx.ui.getEditorText === "function" ? ctx.ui.getEditorText() : "";
+    const rawDraftIdle = env.PI_HIBERNATE_DRAFT_IDLE_MS;
+    const draftIdleMs = rawDraftIdle === "0"
+      ? Number.POSITIVE_INFINITY
+      : (rawDraftIdle && Number.isFinite(Number(rawDraftIdle)) && Number(rawDraftIdle) >= 5_000
+        ? Number(rawDraftIdle)
+        : 60 * 60 * 1000);
+    if (!manual && editorText.trim().length > 0 && (Date.now() - lastActivityAt) < draftIdleMs) {
+      return "unsent editor text";
+    }
     if (hasActiveSubagents()) return "active subagents present";
 
     const activeJobs = getActiveShellJobCount();
@@ -264,6 +273,19 @@ export default function idleHibernate(pi: ExtensionAPI, options: IdleHibernateOp
       fs.writeFileSync(screenTmp, screenText, "utf8");
       fs.renameSync(screenTmp, screenPath);
 
+      const draftPath = path.join(stateDir, `${supervisorPid}.draft`);
+      if (editorText.trim().length > 0) {
+        const draftTmp = `${draftPath}.tmp`;
+        fs.writeFileSync(
+          draftTmp,
+          JSON.stringify({ sessionFile: resumeTarget, text: editorText, savedAt: Date.now() }),
+          { encoding: "utf8", mode: 0o600 },
+        );
+        fs.renameSync(draftTmp, draftPath);
+      } else {
+        try { fs.unlinkSync(draftPath); } catch {}
+      }
+
       fs.writeFileSync(armTmp, `${resumeTarget}\n${paneId}\n`, "utf8");
       fs.renameSync(armTmp, armPath);
 
@@ -285,10 +307,39 @@ export default function idleHibernate(pi: ExtensionAPI, options: IdleHibernateOp
 
     const oldUnsub = g[UNSUB_INPUT_KEY] as (() => void) | undefined;
     if (typeof oldUnsub === "function") oldUnsub();
+    let swallowLeadingEnterUntil = 0;
+    try {
+      const stateDir = getStateDir(options.stateDir);
+      const draftPath = path.join(stateDir, `${supervisorPid}.draft`);
+      if (fs.existsSync(draftPath)) {
+        const rawDraft = fs.readFileSync(draftPath, "utf8");
+        try { fs.unlinkSync(draftPath); } catch {}
+        const parsed = JSON.parse(rawDraft) as { sessionFile?: string; text?: string };
+        const currentSession = ctx.sessionManager.getSessionFile() ?? "FRESH";
+        if (
+          parsed
+          && typeof parsed.text === "string"
+          && parsed.text.length > 0
+          && (parsed.sessionFile === currentSession || (parsed.sessionFile === "FRESH" && !fs.existsSync(currentSession)))
+          && typeof ctx.ui.setEditorText === "function"
+        ) {
+          const cur = typeof ctx.ui.getEditorText === "function" ? ctx.ui.getEditorText() : "";
+          ctx.ui.setEditorText(cur ? `${parsed.text}${cur}` : parsed.text);
+          swallowLeadingEnterUntil = Date.now() + 250;
+        }
+      }
+    } catch {}
     if (typeof ctx.ui.onTerminalInput === "function") {
-      g[UNSUB_INPUT_KEY] = ctx.ui.onTerminalInput(() => {
+      g[UNSUB_INPUT_KEY] = ctx.ui.onTerminalInput((chunk?: string) => {
         inputTouches += 1;
         touch();
+        if (swallowLeadingEnterUntil > 0) {
+          const active = Date.now() <= swallowLeadingEnterUntil;
+          swallowLeadingEnterUntil = 0;
+          if (active && (chunk === "\r" || chunk === "\n")) {
+            return { consume: true } as any;
+          }
+        }
         return undefined;
       });
     }

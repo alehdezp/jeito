@@ -182,7 +182,6 @@ const EXTENSIONS = new Map<string, string>([
 ]);
 
 const cache = new Map<string, { result: StructuralBlockResult; bytes: number }>();
-const lastByPath = new Map<string, { text: string; result: StructuralBlockResult }>();
 let cacheBytes = 0;
 
 export function structuralLanguage(path: string): string | undefined {
@@ -201,8 +200,6 @@ export async function resolveStructuralBlocks(input: {
 }): Promise<StructuralBlockResult | undefined> {
   const language = structuralLanguage(input.path);
   if (!language || !input.text) return undefined;
-  const last = lastByPath.get(input.path);
-  if (last?.text === input.text) return { ...last.result, cache: "hit" };
   const digest = computeDigest(input.text);
   const key = `${digest}:${language}:native`;
   const existing = cache.get(key);
@@ -232,7 +229,6 @@ export async function resolveStructuralBlocks(input: {
       parseMs: Number(data.parseMs ?? 0),
     };
     putCache(key, result, Buffer.byteLength(input.text, "utf8"));
-    lastByPath.set(input.path, { text: input.text, result });
     return result;
   } catch {
     return undefined;
@@ -271,7 +267,10 @@ export async function resolveSyntaxDiagnostics(input: {
 }
 
 /** No-op: structural parsing now runs in-process via native pi-nav with zero child processes. */
-export async function shutdownStructuralBlockResolver(): Promise<void> {}
+export async function shutdownStructuralBlockResolver(): Promise<void> {
+  cache.clear();
+  cacheBytes = 0;
+}
 
 function safeNativeRoot(): string {
   try {

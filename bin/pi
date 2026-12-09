@@ -113,6 +113,21 @@ fi
 # without changing read/edit behavior.
 export PI_NAV_BLOCK_WORKER_IDLE_MS="${PI_NAV_BLOCK_WORKER_IDLE_MS:-10000}"
 export PI_NAV_BLOCK_CACHE_BYTES="${PI_NAV_BLOCK_CACHE_BYTES:-8388608}"
+export VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}"
+export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}"
+export MIMALLOC_PURGE_DELAY="${MIMALLOC_PURGE_DELAY:-0}"
+
+# Never let an inherited global NODE_OPTIONS=--max-old-space-size=4096 inflate
+# child Node tools (tsserver, pyright, vitest, v8-repl-worker) into swap.
+if [[ -n "${NODE_OPTIONS:-}" ]]; then
+  _cleaned_node_opts="$(printf '%s' "$NODE_OPTIONS" | sed -E 's/(^|[[:space:]])--max-old-space-size(=[0-9]+|[[:space:]]+[0-9]+)/ /g; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+  if [[ -n "$_cleaned_node_opts" ]]; then
+    export NODE_OPTIONS="$_cleaned_node_opts"
+  else
+    unset NODE_OPTIONS
+  fi
+  unset _cleaned_node_opts
+fi
 
 # 3. Discover optional compiled pi-sup binary for interactive Herdr TUI panes
 PI_SUP_BIN="${PI_SUP_PATH:-}"
@@ -128,7 +143,7 @@ if [[ -z "$PI_SUP_BIN" || ! -x "$PI_SUP_BIN" ]]; then
 fi
 
 USE_SUP=0
-if [[ -t 0 && -t 1 && "${HERDR_ENV:-}" == "1" && -n "${HERDR_SOCKET_PATH:-}" && -n "${HERDR_PANE_ID:-}" && "${PI_HIBERNATE:-1}" != "0" && -n "$PI_SUP_BIN" && -x "$PI_SUP_BIN" ]]; then
+if [[ -t 0 && -t 1 && "${HERDR_ENV:-}" == "1" && -n "${HERDR_SOCKET_PATH:-}" && -n "${HERDR_PANE_ID:-}" && -z "${PI_SUBAGENT_ID:-}" && -z "${PI_SUBAGENT_SESSION:-}" && "${PI_HIBERNATE:-1}" != "0" && -n "$PI_SUP_BIN" && -x "$PI_SUP_BIN" ]]; then
   case "${1:-}" in
     install|remove|update|list|config) USE_SUP=0 ;;
     *)
@@ -145,16 +160,21 @@ if [[ -t 0 && -t 1 && "${HERDR_ENV:-}" == "1" && -n "${HERDR_SOCKET_PATH:-}" && 
   esac
 fi
 
+_pi_max_old_space=1536
+if [[ -n "${PI_SUBAGENT_ID:-}" || -n "${PI_SUBAGENT_SESSION:-}" ]]; then
+  _pi_max_old_space=1024
+fi
+
 if [[ "$USE_SUP" -eq 1 ]]; then
   exec "$PI_SUP_BIN" "$NODE_BIN" \
     --memory-saver-mode \
     --max-semi-space-size=16 \
-    --max-old-space-size=1536 \
+    --max-old-space-size="$_pi_max_old_space" \
     "$PI_CLI" -- "$@"
 fi
 
 exec "$NODE_BIN" \
   --memory-saver-mode \
   --max-semi-space-size=16 \
-  --max-old-space-size=1536 \
+  --max-old-space-size="$_pi_max_old_space" \
   "$PI_CLI" "$@"

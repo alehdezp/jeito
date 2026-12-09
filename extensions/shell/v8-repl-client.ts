@@ -127,6 +127,8 @@ export class V8ReplClient {
   private stderrTail = "";
   private disposed = false;
   private exitCleanup?: () => void;
+  private idleTimer?: ReturnType<typeof setTimeout>;
+  private readonly idleSleepMs: number;
 
   constructor(opts: V8ReplClientOptions = {}) {
     this.cwd = opts.cwd ? resolve(opts.cwd) : process.cwd();
@@ -143,6 +145,8 @@ export class V8ReplClient {
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 30_000;
     this.startupTimeoutMs = opts.startupTimeoutMs ?? 10_000;
     this.toolHandler = opts.toolHandler;
+    const envIdle = Number(process.env.JEITO_REPL_IDLE_MS ?? "");
+    this.idleSleepMs = Number.isFinite(envIdle) && envIdle >= 0 ? Math.floor(envIdle) : 90_000;
   }
 
   setToolHandler(handler: V8ReplHostToolHandler | undefined): void {
@@ -169,7 +173,13 @@ export class V8ReplClient {
     const tsFlag = process.allowedNodeEnvironmentFlags.has("--experimental-transform-types")
       ? "--experimental-transform-types"
       : "--experimental-strip-types";
-    const args: string[] = ["--no-warnings", tsFlag];
+    const args: string[] = [
+      "--no-warnings",
+      "--memory-saver-mode",
+      "--max-semi-space-size=16",
+      "--max-old-space-size=512",
+      tsFlag,
+    ];
     // Never pass restrictive `--permission --allow-fs-read=<cwd-only>` flags that crash
     // `/tmp`, `/private/tmp`, `/Volumes`, external repo reads, or `v8-sql-engine.ts`.
     // Read-only write blocking & secret-path refusal are enforced directly in the worker's
@@ -182,6 +192,7 @@ export class V8ReplClient {
     if (this.disposed) {
       throw new Error("V8ReplClient has been disposed");
     }
+    this.clearIdleTimer();
     if (this.readyInfo && this.isRunning) {
       return this.readyInfo;
     }
@@ -387,6 +398,7 @@ export class V8ReplClient {
       excludedTools?: string[];
     },
   ): Promise<V8ReplEvalResponse> {
+    this.clearIdleTimer();
     // Strict FIFO serialization per session eliminates silent dropped bindings in parallel child contexts (Opus B4).
     const run = async (): Promise<V8ReplEvalResponse> => {
       const timeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
@@ -407,6 +419,11 @@ export class V8ReplClient {
         timeoutMs + 5_000,
       );
       const { type: _t, id: _i, ...res } = msg as any;
+      if (res.canSuspendLosslessly === true) {
+        this.scheduleLosslessIdleSleep();
+      } else {
+        this.clearIdleTimer();
+      }
       return res as V8ReplEvalResponse;
     };
     const prev = this.evalQueue;
@@ -441,8 +458,65 @@ export class V8ReplClient {
     return msg.stats;
   }
 
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private scheduleLosslessIdleSleep(): void {
+    this.clearIdleTimer();
+    if (this.disposed || this.idleSleepMs <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.disposed || this.pending.size > 0 || !this.isRunning) return;
+      void this.idleSleep();
+    }, this.idleSleepMs);
+    this.idleTimer.unref?.();
+  }
+
+  /** Stop the idle subprocess cleanly while keeping this client reusable on the next eval(). */
+  async idleSleep(): Promise<void> {
+    this.clearIdleTimer();
+    if (this.disposed || this.pending.size > 0) return;
+    const child = this.proc;
+    this.proc = null;
+    this.readyInfo = null;
+    this.startPromise = null;
+    if (!child || child.exitCode !== null) return;
+    try {
+      child.ref();
+      (child.channel as any)?.ref?.();
+    } catch {}
+    await new Promise<void>((resolveSleep) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolveSleep();
+      };
+      const killTimer = setTimeout(() => {
+        this.forceKillProc(child);
+        finish();
+      }, 250);
+      killTimer.unref?.();
+      child.once("exit", () => {
+        clearTimeout(killTimer);
+        finish();
+      });
+      try {
+        if (child.connected) child.send({ type: "shutdown", id: "shutdown" });
+        else this.forceKillProc(child);
+      } catch {
+        this.forceKillProc(child);
+      }
+    });
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.clearIdleTimer();
     if (this.exitCleanup) {
       process.removeListener("exit", this.exitCleanup);
       this.exitCleanup = undefined;

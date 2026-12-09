@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import os from "node:os";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
@@ -18,11 +18,32 @@ export type DiagnosticsResult = LspDiagnostic[] & { inconclusive?: boolean };
 export interface ServerGroup { id: string; files: string[]; }
 export interface ConfiguredServer { id: string; name: string; extensions: string[]; root: (filePath: string) => Promise<string | undefined>; }
 
+export type LspLifecycle = "turn-scoped" | "idle-pooled";
+
+export interface ServerCommandSpec {
+  command: string;
+  args: string[];
+  lifecycle?: LspLifecycle;
+  skipWatchdog?: boolean;
+  buildArgs?: (ctx: { root: string; pid: number }) => string[];
+  env?: (ctx: { root: string; pid: number }) => Record<string, string | undefined>;
+  isEligible?: (ctx: { root: string; workspaceRoot?: string }) => boolean;
+}
+
+export interface ServerLaunchPlan {
+  command: string;
+  bin: string;
+  args: string[];
+  lifecycle: LspLifecycle;
+  useWatchdog: boolean;
+  envOverrides?: Record<string, string | undefined>;
+}
+
 export interface ServerSpec {
   id: string;
   name: string;
   extensions: string[];
-  commands: Array<{ command: string; args: string[] }>;
+  commands: ServerCommandSpec[];
   rootMarkers: string[];
   excludeMarkers?: string[];
   languageIdFor: (ext: string) => string;
@@ -45,7 +66,7 @@ const DEFAULT_MAX_OPEN_DOCS = 64;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_DIAG_TIMEOUT_MS = 15_000;
 const DEFAULT_WARM_QUERY_TIMEOUT_MS = 2_000;
-const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
 const DEFAULT_MAX_CONCURRENT_SERVERS = 3;
 const PUSH_ERROR_SETTLE_MS = 35;
 const PUSH_EMPTY_OPEN_SETTLE_MS = 450;
@@ -111,6 +132,62 @@ function resolveMaxConcurrentServers(): number {
   return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : DEFAULT_MAX_CONCURRENT_SERVERS;
 }
 
+function stripJsonc(text: string): string {
+  const noComments = text.replace(
+    /"(?:\\.|[^"\\])*"|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
+    match => (match.startsWith("\"") ? match : ""),
+  );
+  return noComments.replace(/,\s*([}\]])/g, "$1");
+}
+
+function isTs7LspCompatible(root: string): boolean {
+  const visited = new Set<string>();
+  const initial = join(root, "tsconfig.json");
+  if (!existsSync(initial)) return false;
+  const queue: string[] = [initial];
+  while (queue.length > 0 && visited.size < 16) {
+    const cur = queue.shift()!;
+    if (visited.has(cur) || !existsSync(cur)) continue;
+    visited.add(cur);
+    let parsed: Record<string, any>;
+    try {
+      parsed = JSON.parse(stripJsonc(readFileSync(cur, "utf8")));
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== "object") return false;
+    const co = parsed.compilerOptions && typeof parsed.compilerOptions === "object" ? parsed.compilerOptions : {};
+    if (typeof co.baseUrl === "string" && co.baseUrl.trim() !== "") return false;
+    const mr = typeof co.moduleResolution === "string" ? co.moduleResolution.toLowerCase() : "";
+    if (mr === "node" || mr === "node10" || mr === "classic") return false;
+    const tgt = typeof co.target === "string" ? co.target.toLowerCase() : "";
+    if (tgt === "es3" || tgt === "es5") return false;
+    if (Array.isArray(co.plugins) && co.plugins.length > 0) return false;
+    if (typeof parsed.extends === "string" && parsed.extends.startsWith(".")) {
+      const next = resolve(dirname(cur), parsed.extends);
+      const resolvedExtends = existsSync(next) ? next : existsSync(`${next}.json`) ? `${next}.json` : "";
+      if (!resolvedExtends) return false;
+      queue.push(resolvedExtends);
+    }
+    if (Array.isArray(parsed.references)) {
+      for (const ref of parsed.references) {
+        const refPath = typeof ref?.path === "string" ? ref.path.trim() : "";
+        if (!refPath) continue;
+        const base = resolve(dirname(cur), refPath);
+        const refConfig = existsSync(base) && statSync(base).isFile()
+          ? base
+          : existsSync(join(base, "tsconfig.json"))
+            ? join(base, "tsconfig.json")
+            : existsSync(`${base}.json`)
+              ? `${base}.json`
+              : "";
+        if (refConfig) queue.push(refConfig);
+      }
+    }
+  }
+  return true;
+}
+
 function killProcessTree(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
   const pid = child.pid;
   if (pid && process.platform !== "win32") {
@@ -128,7 +205,21 @@ export const BUILTIN_SERVERS: ServerSpec[] = [
     id: "typescript",
     name: "TypeScript Language Server",
     extensions: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
-    commands: [{ command: "typescript-language-server", args: ["--stdio"] }],
+    commands: [
+      {
+        command: "tsrs",
+        args: ["--lsp", "-stdio"],
+        lifecycle: "turn-scoped",
+        skipWatchdog: true,
+        buildArgs: ({ pid }) => ["--lsp", "-stdio", "-clientProcessId", String(pid)],
+        env: () => ({
+          MIMALLOC_PURGE_DELAY: process.env.MIMALLOC_PURGE_DELAY ?? "0",
+          RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS ?? "2",
+        }),
+        isEligible: ({ root }) => process.env.JEITO_DISABLE_TSRS_LSP !== "1" && isTs7LspCompatible(root),
+      },
+      { command: "typescript-language-server", args: ["--stdio"], lifecycle: "idle-pooled" },
+    ],
     rootMarkers: ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock", "tsconfig.json", "jsconfig.json", "package.json"],
     excludeMarkers: ["deno.json", "deno.jsonc"],
     preferLocalNodeBin: true,
@@ -138,7 +229,17 @@ export const BUILTIN_SERVERS: ServerSpec[] = [
     id: "rust",
     name: "rust-analyzer",
     extensions: [".rs"],
-    commands: [{ command: "rust-analyzer", args: [] }],
+    commands: [
+      {
+        command: "rust-analyzer",
+        args: [],
+        lifecycle: "idle-pooled",
+        env: () => ({
+          RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS ?? "2",
+          CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS ?? "2",
+        }),
+      },
+    ],
     rootMarkers: ["Cargo.toml"],
     languageIdFor: () => "rust",
   },
@@ -146,7 +247,33 @@ export const BUILTIN_SERVERS: ServerSpec[] = [
     id: "python",
     name: "Python Language Server",
     extensions: [".py", ".pyi"],
-    commands: [{ command: "pyright-langserver", args: ["--stdio"] }, { command: "pylsp", args: [] }],
+    commands: [
+      {
+        command: "ty",
+        args: ["server"],
+        lifecycle: "turn-scoped",
+        skipWatchdog: true,
+        env: ({ root }) => {
+          const lexicalVenv = existsSync(join(root, ".venv")) ? join(root, ".venv") : undefined;
+          return {
+            MIMALLOC_PURGE_DELAY: process.env.MIMALLOC_PURGE_DELAY ?? "0",
+            RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS ?? "2",
+            ...(lexicalVenv && !process.env.VIRTUAL_ENV ? { VIRTUAL_ENV: lexicalVenv } : {}),
+          };
+        },
+        isEligible: ({ root }) => process.env.JEITO_DISABLE_TY_LSP !== "1" && !existsSync(join(root, "pyrightconfig.json")),
+      },
+      {
+        command: "pyrefly",
+        args: ["lsp"],
+        lifecycle: "turn-scoped",
+        skipWatchdog: true,
+        env: () => ({ RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS ?? "2" }),
+        isEligible: ({ root }) => process.env.JEITO_DISABLE_PYREFLY_LSP !== "1" && !existsSync(join(root, "pyrightconfig.json")),
+      },
+      { command: "pyright-langserver", args: ["--stdio"], lifecycle: "idle-pooled" },
+      { command: "pylsp", args: [], lifecycle: "idle-pooled" },
+    ],
     rootMarkers: ["pyproject.toml", "pyrightconfig.json", "setup.py", "setup.cfg", "requirements.txt", ".venv"],
     languageIdFor: () => "python",
   },
@@ -154,7 +281,17 @@ export const BUILTIN_SERVERS: ServerSpec[] = [
     id: "go",
     name: "gopls",
     extensions: [".go"],
-    commands: [{ command: "gopls", args: [] }],
+    commands: [
+      {
+        command: "gopls",
+        args: [],
+        lifecycle: "idle-pooled",
+        env: () => ({
+          GOMEMLIMIT: process.env.GOMEMLIMIT ?? "1024MiB",
+          GOMAXPROCS: process.env.GOMAXPROCS ?? "2",
+        }),
+      },
+    ],
     rootMarkers: ["go.work", "go.mod"],
     languageIdFor: () => "go",
   },
@@ -162,7 +299,7 @@ export const BUILTIN_SERVERS: ServerSpec[] = [
     id: "clangd",
     name: "clangd",
     extensions: [".c", ".h", ".cpp", ".hpp", ".cc", ".cxx"],
-    commands: [{ command: "clangd", args: [] }],
+    commands: [{ command: "clangd", args: ["--background-index=false", "-j=2"], lifecycle: "idle-pooled" }],
     rootMarkers: ["compile_commands.json", "CMakeLists.txt", "Makefile", ".clangd", "meson.build"],
     languageIdFor: ext => (ext === ".c" ? "c" : "cpp"),
   },
@@ -210,7 +347,7 @@ export const BUILTIN_SERVERS: ServerSpec[] = [
     id: "zig",
     name: "zls",
     extensions: [".zig"],
-    commands: [{ command: "zls", args: [] }],
+    commands: [{ command: "zls", args: [], lifecycle: "turn-scoped", skipWatchdog: true }],
     rootMarkers: ["build.zig", "build.zig.zon"],
     languageIdFor: () => "zig",
   },
@@ -313,6 +450,30 @@ function resolveBinary(command: string, root: string, workspaceRoot: string | un
   for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
     const candidate = join(dir, command);
     if (isExecutable(candidate)) return candidate;
+  }
+  const localUserBin = join(os.homedir(), ".local", "bin", command);
+  if (isExecutable(localUserBin)) return localUserBin;
+  return undefined;
+}
+
+export function resolveServerLaunchPlan(
+  spec: ServerSpec,
+  root: string,
+  workspaceRoot?: string,
+  pid = process.pid,
+): ServerLaunchPlan | undefined {
+  for (const c of spec.commands) {
+    if (c.isEligible && !c.isEligible({ root, workspaceRoot })) continue;
+    const bin = resolveBinary(c.command, root, workspaceRoot, spec.preferLocalNodeBin);
+    if (!bin) continue;
+    return {
+      command: c.command,
+      bin,
+      args: c.buildArgs ? c.buildArgs({ root, pid }) : c.args,
+      lifecycle: c.lifecycle ?? "idle-pooled",
+      useWatchdog: process.platform !== "win32" && c.skipWatchdog !== true,
+      envOverrides: c.env ? c.env({ root, pid }) : undefined,
+    };
   }
   return undefined;
 }
@@ -586,6 +747,11 @@ export class LspConnection {
   private closing = false;
   private closedNotified = false;
   private exitError: Error | undefined;
+  private _lifecycle: LspLifecycle = "idle-pooled";
+
+  get lifecycle(): LspLifecycle {
+    return this._lifecycle;
+  }
 
   constructor(
     spec: ServerSpec,
@@ -666,36 +832,46 @@ export class LspConnection {
 
   private async spawnAndInitialize(timeoutMs: number, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) throw abortError();
-    let chosen: { bin: string; args: string[] } | undefined;
-    for (const c of this.spec.commands) {
-      const bin = resolveBinary(c.command, this.root, this.workspaceRoot, this.spec.preferLocalNodeBin);
-      if (bin) { chosen = { bin, args: c.args }; break; }
-    }
-    if (!chosen) throw new Error(`Language server binary not found: ${this.spec.commands.map(c => c.command).join(", ")}`);
+    const plan = resolveServerLaunchPlan(this.spec, this.root, this.workspaceRoot);
+    if (!plan) throw new Error(`Language server binary not found: ${this.spec.commands.map(c => c.command).join(", ")}`);
 
-    const useWatchdog = process.platform !== "win32";
+    this._lifecycle = plan.lifecycle;
+    const useWatchdog = plan.useWatchdog;
     const watchdogEnv: NodeJS.ProcessEnv | undefined = useWatchdog ? { ...process.env } : undefined;
     if (watchdogEnv) {
       const origNodeOptions = watchdogEnv.NODE_OPTIONS;
       delete watchdogEnv.NODE_OPTIONS;
       if (origNodeOptions !== undefined) {
-        watchdogEnv.JEITO_LSP_ORIG_NODE_OPTIONS = origNodeOptions;
+        const sanitized = origNodeOptions.replace(/(^|\s)--max-old-space-size(?:=\d+|\s+\d+)/g, " ").trim();
+        if (sanitized) watchdogEnv.JEITO_LSP_ORIG_NODE_OPTIONS = sanitized;
+        else delete watchdogEnv.JEITO_LSP_ORIG_NODE_OPTIONS;
       } else {
         delete watchdogEnv.JEITO_LSP_ORIG_NODE_OPTIONS;
       }
+      if (plan.envOverrides) {
+        for (const [k, v] of Object.entries(plan.envOverrides)) {
+          if (v !== undefined) watchdogEnv[k] = v;
+        }
+      }
     }
+    const directEnv: NodeJS.ProcessEnv | undefined = !useWatchdog
+      ? {
+        ...process.env,
+        ...(plan.envOverrides ?? {}),
+      }
+      : undefined;
     const child = useWatchdog
-      ? spawn(process.execPath, ["-e", LSP_WATCHDOG_SCRIPT, String(process.pid), chosen.bin, ...chosen.args], {
+      ? spawn(process.execPath, ["-e", LSP_WATCHDOG_SCRIPT, String(process.pid), plan.bin, ...plan.args], {
           cwd: this.root,
           stdio: ["pipe", "pipe", "pipe"],
           env: watchdogEnv,
           detached: true,
         })
-      : spawn(chosen.bin, chosen.args, {
+      : spawn(plan.bin, plan.args, {
           cwd: this.root,
           stdio: ["pipe", "pipe", "pipe"],
-          env: process.env,
-          detached: false,
+          env: directEnv ?? process.env,
+          detached: process.platform !== "win32",
         });
     this.child = child;
     registerLiveConnection(this);
@@ -745,6 +921,11 @@ export class LspConnection {
         ...(this.spec.id === "typescript"
           ? {
             initializationOptions: {
+              disableAutomaticTypingAcquisition: true,
+              maxTsServerMemory: 1024,
+              tsserver: {
+                useSyntaxServer: "never",
+              },
               preferences: {
                 providePrefixAndSuffixTextForRename: false,
               },
@@ -807,7 +988,7 @@ export class LspConnection {
       const cleanup = () => { signal?.removeEventListener("abort", onAbort); };
       this.pending.set(id, { resolve: resolveReq, reject: rejectReq, cleanup });
       signal?.addEventListener("abort", onAbort, { once: true });
-      this.writeRaw({ jsonrpc: "2.0", id, method, params });
+      this.writeRaw(params === undefined ? { jsonrpc: "2.0", id, method } : { jsonrpc: "2.0", id, method, params });
     });
   }
 
@@ -816,7 +997,10 @@ export class LspConnection {
     if (msg.id !== undefined && typeof msg.method === "string") {
       if (msg.method === "workspace/configuration") {
         const items = Array.isArray(msg.params?.items) ? msg.params.items : [];
-        this.writeRaw({ jsonrpc: "2.0", id: msg.id, result: items.map(() => ({})) });
+        const cfg = this.spec.id === "typescript"
+          ? { useAliasesForRename: false, preferences: { useAliasesForRename: false } }
+          : {};
+        this.writeRaw({ jsonrpc: "2.0", id: msg.id, result: items.map(() => cfg) });
       } else if (msg.method === "workspace/applyEdit") {
         this.writeRaw({ jsonrpc: "2.0", id: msg.id, result: { applied: false } });
       } else {
@@ -1667,7 +1851,7 @@ export class LspConnection {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 1500);
       t.unref?.();
-      await this.sendRequest("shutdown", null, ctrl.signal).catch(() => {});
+      await this.sendRequest("shutdown", undefined, ctrl.signal).catch(() => {});
       clearTimeout(t);
       this.sendNotification("exit");
       if (await waitExit(500)) {
@@ -1941,6 +2125,42 @@ export async function shutdownAllLspServices(): Promise<void> {
   await Promise.all(tasks);
 }
 export const shutdownAllLspClients = shutdownAllLspServices;
+export async function shutdownLspForRoot(root: string): Promise<void> {
+  const target = canonicalPath(root);
+  const tasks: Promise<void>[] = [];
+  for (const conn of [...liveConnections]) {
+    if (conn.root === target || isInside(conn.root, target)) {
+      tasks.push(conn.shutdown().catch(() => {}));
+    }
+  }
+  await Promise.all(tasks);
+}
+
+export function getLspLifecycleForFile(filePath: string, workspaceRoot?: string): LspLifecycle | undefined {
+  const p = pool();
+  const spec = p.getSpecsForFile(filePath)[0];
+  if (!spec) return undefined;
+  const resolved = p.resolveProjectRoot(filePath, workspaceRoot);
+  if (!resolved) return undefined;
+  return resolveServerLaunchPlan(spec, resolved.root, workspaceRoot)?.lifecycle;
+}
+
+export function hasFastNativeLspForFile(filePath: string, workspaceRoot?: string): boolean {
+  return getLspLifecycleForFile(filePath, workspaceRoot) === "turn-scoped";
+}
+
+export async function shutdownTurnScopedLspServices(): Promise<void> {
+  const tasks: Promise<void>[] = [];
+  for (const conn of [...liveConnections]) {
+    if (conn.lifecycle === "turn-scoped" && !conn.isBusy) {
+      notifyIdleShutdown(conn.spec.id, conn.root);
+      tasks.push(conn.shutdown().catch(() => {}));
+    }
+  }
+  await Promise.all(tasks);
+}
+
+export const shutdownFastNativeLspServices = shutdownTurnScopedLspServices;
 
 export const PRE_HIBERNATE_HOOKS_KEY = Symbol.for("pi.jeito.preHibernateHooks.v1");
 (() => {

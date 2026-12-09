@@ -245,6 +245,10 @@ export async function runPatchLspOverlay(opts: {
     };
   } finally {
     try {
+      const { shutdownLspForRoot } = await import("../codeweave-pi/src/core/lsp-client.ts");
+      await shutdownLspForRoot(lab.labRoot);
+    } catch {}
+    try {
       resetLab({ baseCwd: opts.baseCwd, sessionId, branch: tmpBranch });
     } catch {}
   }

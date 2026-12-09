@@ -559,8 +559,22 @@ static bool locate_cli_boundary(int orig_argc, char **orig_argv, int *prefix_end
   return false;
 }
 
+// Pi CLI flags that consume the immediately following argv element as their value.
+static bool option_takes_value(const char *arg) {
+  return strcmp(arg, "--model") == 0 || strcmp(arg, "-m") == 0 ||
+         strcmp(arg, "--provider") == 0 || strcmp(arg, "--thinking") == 0 ||
+         strcmp(arg, "--mode") == 0 || strcmp(arg, "--models") == 0 ||
+         strcmp(arg, "--tools") == 0 || strcmp(arg, "--api-key") == 0 ||
+         strcmp(arg, "--system-prompt") == 0 || strcmp(arg, "--append-system-prompt") == 0 ||
+         strcmp(arg, "--session-dir") == 0 || strcmp(arg, "--export") == 0 ||
+         strcmp(arg, "-e") == 0 || strcmp(arg, "--extension") == 0 ||
+         strcmp(arg, "--skill") == 0 || strcmp(arg, "--prompt-template") == 0 ||
+         strcmp(arg, "--theme") == 0;
+}
+
 // Build wake argv preserving ALL original post-cli.js CLI flags (--model, --thinking, -e, etc.),
-// stripping ONLY duplicate session-selector flags (--session, --session=*, -c, --continue, -r, --resume).
+// stripping duplicate session-selector flags (--session, --session=*, -c, --continue, -r, --resume)
+// AND any positional initial prompt arguments when resuming an existing session (!is_fresh).
 static char **build_wake_argv(int orig_argc, char **orig_argv, int prefix_end, int pi_args_start,
                               const char *wake_session) {
   size_t max_slots = (size_t)orig_argc + 4;
@@ -573,8 +587,18 @@ static char **build_wake_argv(int orig_argc, char **orig_argv, int prefix_end, i
   }
 
   bool is_fresh = (!wake_session || strcmp(wake_session, "FRESH") == 0);
+  bool after_double_dash = false;
   for (int i = pi_args_start; i < orig_argc; i++) {
     const char *arg = orig_argv[i];
+    if (!after_double_dash && strcmp(arg, "--") == 0) {
+      after_double_dash = true;
+      if (is_fresh) out[k++] = (char *)arg;
+      continue;
+    }
+    if (after_double_dash) {
+      if (is_fresh) out[k++] = (char *)arg;
+      continue;
+    }
     if (strcmp(arg, "--session") == 0) {
       if (i + 1 < orig_argc) i++; // skip session value too
       continue;
@@ -584,6 +608,17 @@ static char **build_wake_argv(int orig_argc, char **orig_argv, int prefix_end, i
     }
     if (strcmp(arg, "-c") == 0 || strcmp(arg, "--continue") == 0 ||
         strcmp(arg, "-r") == 0 || strcmp(arg, "--resume") == 0) {
+      continue;
+    }
+    if (option_takes_value(arg)) {
+      out[k++] = (char *)arg;
+      if (i + 1 < orig_argc) {
+        out[k++] = orig_argv[++i];
+      }
+      continue;
+    }
+    if (!is_fresh && arg[0] != '-') {
+      // Strip positional initial prompt so waking a hibernated session never replays it.
       continue;
     }
     out[k++] = (char *)arg;

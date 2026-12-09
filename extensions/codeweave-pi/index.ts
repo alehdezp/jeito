@@ -16,7 +16,7 @@ import { appendLifecycleAuditSync, lifecycleAuditPath } from "./src/core/navigat
 import { scheduleQmdDocsRefresh, shutdownQmdDocsRefreshes } from "./src/core/qmd-docs-refresh.ts";
 import { shutdownStructuralBlockResolver } from "./src/core/structural-block-resolver.ts";
 import { shutdownLspValidation, validateFilesWithLsp } from "./src/core/lsp-validation.ts";
-import { primaryServerId, shutdownAllLspServices } from "./src/core/lsp-client.ts";
+import { primaryServerId, shutdownAllLspServices, shutdownTurnScopedLspServices } from "./src/core/lsp-client.ts";
 import { structuredLspError, structuredLspResult } from "./src/core/structured-output.ts";
 import { detectProjectRoot, isEphemeralWorktreePath, isUnsafePreparationRoot, resolvePreparationRoot } from "./src/core/project-root.ts";
 import { resetGitHeadGuard } from "./src/core/git-head-guard.ts";
@@ -1663,9 +1663,10 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     resetShapeSessionTracking(resolveSeenSessionId(ctx));
     shadowStore.clearSession(resolveSeenSessionId(ctx));
   });
-  on("session_compact", () => {
+  on("session_compact", (_event: any, ctx: any) => {
     clearSessionSeenLedger();
     resetUnreadDependentsTelemetry();
+    frozenProjectMapManager.resetSession(resolveSeenSessionId(ctx));
   });
   on("session_start", async (event: any, ctx: any) => {
     snapshots.forgetAuthority();
@@ -2006,6 +2007,27 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     return undefined;
   });
 
+  function hasPersistedProjectMapInCurrentBranch(ctx: any): boolean {
+    const branch = typeof ctx?.sessionManager?.getBranch === "function"
+      ? ctx.sessionManager.getBranch()
+      : typeof ctx?.sessionManager?.getEntries === "function"
+        ? ctx.sessionManager.getEntries()
+        : undefined;
+    if (!Array.isArray(branch) || branch.length === 0) return false;
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
+      if (!entry || typeof entry !== "object") continue;
+      if (entry.type === "compaction") return false;
+      if (
+        (entry.type === "custom_message" && entry.customType === "jeito-project-map")
+        || (entry.type === "message" && entry.message?.customType === "jeito-project-map")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   on("before_agent_start", async (event: any, ctx: any) => {
     const rawSelected = event.systemPromptOptions?.selectedTools ?? pi.getActiveTools();
     const selected = new Set((Array.isArray(rawSelected) ? rawSelected : []).map((tool: any) => typeof tool === "string" ? tool : tool?.name).filter(Boolean));
@@ -2013,18 +2035,24 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
     const systemPrompt = event.systemPrompt;
     let extra = "";
     const tailNotices: string[] = [];
+    let emitTurn1ProjectMap = false;
     const prompt = String(event.prompt ?? "");
     const cwd = ctx?.cwd ?? process.cwd();
     const root = detectProjectRoot(cwd).root;
     const loaded = loadNavigationAutomationConfig();
     const hasSessionEpoch = Boolean(ctx?.sessionManager);
 
-    // In real session epochs, freeze Turn-1 Project Map immediately after event.systemPrompt
-    // and route any variable per-turn notices (readiness/HEAD/runtime) to tail messages so
-    // systemPrompt stays 100% byte-identical across turns (0% KV-cache invalidation).
+    // In real session epochs, never mutate event.systemPrompt with per-repo/worktree volatile
+    // metadata (branch, dirty count, repo map). Emit the frozen Turn-1 Project Map ONCE as a
+    // persisted hidden message (`jeito-project-map`) and route subsequent HEAD/readiness notices
+    // to tail messages (`jeito-project-map-head`), keeping `systemInstruction + tools` 100%
+    // byte-identical both across turns and across sibling sessions/subagents.
     if (hasSessionEpoch) {
       const frozen = frozenProjectMapManager.getOrFreeze(resolveSeenSessionId(ctx), cwd);
-      if (frozen.frozenText) extra = `\n\n${frozen.frozenText}`;
+      if (frozen.frozenText && frozen.isFirstEmission && !hasPersistedProjectMapInCurrentBranch(ctx)) {
+        emitTurn1ProjectMap = true;
+        tailNotices.push(frozen.frozenText);
+      }
       if (frozen.headNotice) tailNotices.push(frozen.headNotice);
     }
 
@@ -2058,8 +2086,8 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
 
     const tailMessage = tailNotices.length > 0
       ? {
-        customType: "jeito-project-map-head",
-        content: tailNotices.join("\n"),
+        customType: emitTurn1ProjectMap ? "jeito-project-map" : "jeito-project-map-head",
+        content: tailNotices.join("\n\n"),
         display: false,
       }
       : undefined;
@@ -2091,7 +2119,15 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
   }
 
 
+  on("agent_end", async () => {
+    void shutdownTurnScopedLspServices().catch(() => {});
+  });
+  on("agent_settled", async () => {
+    void shutdownTurnScopedLspServices().catch(() => {});
+  });
+
   on("session_shutdown", async (event: any, ctx: any) => {
+    snapshots.clear();
     clearCodemodeAuthorityTracking();
     resetGitHeadGuard();
     clearSessionSeenLedger();

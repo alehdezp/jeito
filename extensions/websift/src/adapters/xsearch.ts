@@ -110,7 +110,12 @@ async function requestXSearch(body: XSearchRequestBody, ctx: OpContext, fetchImp
     const response = await fetchImpl(XAI_RESPONSES_URL, {
       method: "POST",
       signal: controller.signal,
-      headers: { Authorization: `Bearer ${ctx.credential}`, "Content-Type": "application/json", "User-Agent": USER_AGENT },
+      headers: {
+        Authorization: `Bearer ${ctx.credential}`,
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+        ...((process.env.BILLION_CONTEXT_PROXY || process.env.BILLION_CONTEXT_ATTACH) ? { "x-bili-passthrough": "1" } : {}),
+      },
       body: JSON.stringify(body),
     });
     if (!response.ok) {
