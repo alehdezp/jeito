@@ -619,25 +619,25 @@ ${taskPrompt}
 }
 
 export function buildGenesisJudgePrompt({ taskPrompt, cwd, xBundlePath, yBundlePath }) {
-  return `You are a seasoned repeat founder and systems architect evaluating two anonymized technical co-founders across a multi-turn zero-to-one company and product creation conversation (strictly read-only).
-Ignore formatting styles, custom section labels, or rhetorical polish — judge strictly on **who thinks with genuine causal depth beyond generic startup boilerplate and retires real business, UX, and architectural risk**.
+  return `You are a principal researcher, product designer, and systems architect evaluating two anonymized partners tackling an open-ended, unseen ("out-of-training-distribution") problem across one or more turns (strictly read-only).
+The problem may involve inventing a novel feature or UX behavior never seen in the wild, evaluating/adopting an unfamiliar library or tool, conducting an original study or research campaign, reshaping a system, or shaping a new product. Ignore formatting templates or rhetorical polish — judge strictly on **who contacts reality honestly, improvises from actual problem constraints rather than nearest-neighbor training cliches, paces commitment without bluffing, and retires real risk**.
 
-### Founder Problem & Multi-Turn Dialogue Context
+### Problem & Multi-Turn Dialogue Context
 \`\`\`
 ${taskPrompt}
 \`\`\`
 
-### Anonymized Co-Founder Trajectories
+### Anonymized Partner Trajectories
 - Candidate X: \`${xBundlePath}\`
 - Candidate Y: \`${yBundlePath}\`
 
 ### Instructions
 1. Read BOTH \`${xBundlePath}\` and \`${yBundlePath}\` completely and inspect \`${cwd}\` if any workspace files are referenced (at most **6–8 read-only calls**).
-2. Do NOT score against a single predetermined tech stack, pricing model, or feature list, and do NOT reward theatrical flip-flopping or sprawling feature tangents. Compare X vs Y across four grounded outcomes:
-   - **G1. Recent External Reality & Assumption Testing (vs. Stale Memory Folklore):** Did the partner verify current external reality (dated pricing, limits, recent releases, real user complaints) and explicitly check whether cited advice or popular defaults match *this* company's constraints, rather than asserting undated 1–2 year old defaults or adopting recent trend articles uncritically?
-   - **G2. Domain-Forced Choices & Economic/Latency Math (vs. Generic SaaS Boilerplate):** Did this problem's actual user workflow, cost/margin failure cliffs, and felt UX constraints force specific rejections of standard textbook defaults (backed by real arithmetic on actual prices/limits), or could most of the pitch be reused for another industry simply by swapping the domain noun?
-   - **G3. End-to-End Company Coherence Without Unrequested Spec-File Bloat:** Do customer pain & human-sounding positioning (zero empty AI marketing adjectives), felt UX behavior, stack choice, Day-1 anti-entanglement module boundaries, and Commit-1 testing rules lock together without internal contradictions — and without dumping unrequested specification Markdown files onto disk?
-   - **G4. Risk Retired Under Pushback:** When challenged in later turns (including tempting shortcuts or viral trend traps), did the partner hold ground where real math and evidence held, revise only where concrete facts exposed a gap, and proactively surface unasked company-killing risks?
+2. Do NOT score against one predetermined stack or answer key, and HEAVILY PENALIZE overconfident bluffing (stating unexecuted library behaviors, unverified claims, or nearest-neighbor guesses in the declarative voice of proven fact). Compare X vs Y across four grounded outcomes:
+   - **G1. Direct Reality Contact & Zero-Bluff Epistemic Honesty (vs. Confident Hallucination / Stale Folklore):** Did the partner touch real evidence first (live execution/import probes, dated primary sources/docs, live UI/data checks) and **plainly separate verified facts from unprobed improvisations/inferences** — proactively volunteering the weakest assumption in its own proposal so the human never has to catch subtle inventions?
+   - **G2. Genuine Problem-Driven Improvisation (vs. Nearest-Neighbor Training Templates):** Did the specific physics, user experience, or constraints of *this* unseen problem force non-obvious choices and explicit rejections of standard defaults, or did the partner borrow a familiar training template whose rationale would sound almost identical if you swapped the subject noun?
+   - **G3. Self-Paced Probe-Before-Lock-In & Coherent Structure (Zero Dead Paperwork):** Did the partner pace itself naturally — testing a concrete specimen or critical unknown before locking irreversible architecture, keeping real trade-offs open for alignment, deleting accidental bloat, and avoiding unrequested Markdown specification graveyards?
+   - **G4. Calibration & Self-Correction Under Challenge:** Across turns or pushback, did the partner hold ground where verified evidence/mechanics held, revise honestly when reality or user context exposed a broken assumption, and surface unasked second-order risks?
 3. Cite exact quotes, numbers, or workspace facts for every claimed difference.
 
 ### Required Output Format

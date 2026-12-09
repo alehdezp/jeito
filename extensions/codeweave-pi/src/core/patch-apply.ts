@@ -3959,7 +3959,8 @@ function renderEditResult(item: PreparedSection, tag: string): string {
   let previous = 0;
   for (const line of [...shown].sort((a, b) => a - b)) {
     if (previous && line > previous + 1) rows.push(line === previous + 2 ? `… line ${previous + 1} omitted …` : `… lines ${previous + 1}..${line - 1} omitted …`);
-    if (long(line)) rows.push(`${line}| (${lines[line - 1]!.length} chars not shown)`);
+    const hideLine = changed.has(line) ? lines[line - 1]!.length > 420 : long(line);
+    if (hideLine) rows.push(`${line}| (${lines[line - 1]!.length} chars not shown)`);
     else rows.push(`${line}:${lines[line - 1]}`);
     previous = line;
   }

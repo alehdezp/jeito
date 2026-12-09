@@ -245,8 +245,8 @@ export async function runPatchLspOverlay(opts: {
     };
   } finally {
     try {
-      const { shutdownLspForRoot } = await import("../codeweave-pi/src/core/lsp-client.ts");
-      await shutdownLspForRoot(lab.labRoot);
+      const shutdownFn = (globalThis as any)[Symbol.for("pi.jeito.shutdownLspForRoot.v1")];
+      if (typeof shutdownFn === "function") await shutdownFn(lab.labRoot);
     } catch {}
     try {
       resetLab({ baseCwd: opts.baseCwd, sessionId, branch: tmpBranch });

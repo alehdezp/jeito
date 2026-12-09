@@ -2135,6 +2135,7 @@ export async function shutdownLspForRoot(root: string): Promise<void> {
   }
   await Promise.all(tasks);
 }
+(globalThis as any)[Symbol.for("pi.jeito.shutdownLspForRoot.v1")] = shutdownLspForRoot;
 
 export function getLspLifecycleForFile(filePath: string, workspaceRoot?: string): LspLifecycle | undefined {
   const p = pool();

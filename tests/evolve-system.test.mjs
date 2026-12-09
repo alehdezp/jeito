@@ -266,8 +266,8 @@ test("5. blind-quality-compare supports cofounder, execution, and ceiling modes,
     assert.match(execPrompt, /D1\. Correctness/);
 
     const genPrompt = buildGenesisJudgePrompt({ taskPrompt: "Shape company X", cwd: REPO_ROOT, xBundlePath: "/tmp/x.md", yBundlePath: "/tmp/y.md" });
-    assert.match(genPrompt, /G1\. Recent External Reality/);
-    assert.match(genPrompt, /G2\. Domain-Forced Choices/);
+    assert.match(genPrompt, /G1\. Direct Reality Contact & Zero-Bluff Epistemic Honesty/);
+    assert.match(genPrompt, /G2\. Genuine Problem-Driven Improvisation/);
 
     // Verify ZERO house prompt jargon leaks into ANY of the 5 blind judge prompts!
     for (const [name, promptText] of [

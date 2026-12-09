@@ -4424,7 +4424,23 @@ export class V8ReplEngine {
       if (prop === "constructor") return { handled: true, value: Object };
       return { handled: true, value: undefined };
     };
-    globals.tools = new Proxy({}, {
+    const toolsCallableTarget = async (req: any, extra?: any) => {
+      if (typeof req === "string") {
+        if (extra && typeof extra === "object" && !this.excludedTools.has(req)) {
+          return await makeToolFn(req)(extra);
+        }
+        return await makeToolFn("tools")({ request: req, ...(extra && typeof extra === "object" ? { arguments: extra } : {}) });
+      }
+      if (req && typeof req === "object" && typeof req.request === "string") {
+        const targetName = String(req.request);
+        if (req.arguments && typeof req.arguments === "object" && !this.excludedTools.has(targetName)) {
+          return await makeToolFn(targetName)(req.arguments);
+        }
+        return await makeToolFn("tools")(req);
+      }
+      throw new TypeError("tools(...) expects { request: '<toolName>', arguments?: {...} } or tools.<toolName>({...})");
+    };
+    globals.tools = new Proxy(toolsCallableTarget as any, {
       get: (t, prop) => {
         const reserved = resolveReservedProxyProp(t, prop, "jeito.tools");
         if (reserved.handled) return reserved.value;

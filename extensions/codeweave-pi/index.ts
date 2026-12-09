@@ -1806,7 +1806,8 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
               intervals: certified.intervals,
             });
           }
-          if (hasRead && !content.some((c: any) => typeof c?.text === "string" && c.text.includes(READ_NUDGE_SENTINEL))) {
+          const failedMissingCwd = Boolean(_event?.isError && content.some((c: any) => typeof c?.text === "string" && /^\s*cwd does not exist:/i.test(c.text)));
+          if (hasRead && !failedMissingCwd && !content.some((c: any) => typeof c?.text === "string" && c.text.includes(READ_NUDGE_SENTINEL))) {
             hints.push(`[jeito hint] ${READ_NUDGE}`);
           }
           if (hasWrite && !content.some((c: any) => typeof c?.text === "string" && c.text.includes("Prefer `write`/`edit` over `bash cat >`"))) {
