@@ -500,6 +500,26 @@ test("EXP-020: head-to-head council collision, loud cross-family fallback, hash-
     assert.match(firewall, /Whole-Session Mission \(Human #1\): Evolve jeito 20x ambitiously/);
     assert.match(firewall, /Latest Human Turn \(Human #2\): Now test multi-zone specialist resumption/);
     assert.match(firewall, /Active Disagreements: D1:Offline conflict resolution/);
+
+    // 5. EXP-023: intent.bet enforces Decision-Diff (`defaultRejected`) + `killSignal` (zero dead spec docs)
+    const { executeIntentBet } = await import("./codemode-council.ts");
+    const badBet = executeIntentBet({ bet: "Use Next.js + Postgres" }, mockCtx, store);
+    assert.equal(badBet.ok, false, "intent.bet must reject generic bets lacking defaultRejected + killSignal");
+    const goodBet = executeIntentBet(
+      {
+        id: "B1",
+        bet: "Run voice transcription & VAD locally via WebGPU/WASM before syncing compact turns",
+        defaultRejected: "Flat $19/mo server-streamed Whisper/Realtime WebSocket SaaS",
+        killSignal: "Server audio streaming exceeds $24/user/mo at >45 min/day active clinician dictation",
+        oracleUsed: "Live Dec-2026 API pricing math in codemode",
+      },
+      mockCtx,
+      store,
+    );
+    assert.equal(goodBet.ok, true);
+    const treeWithBets = executeIntentTree({}, mockCtx, store);
+    assert.equal(treeWithBets.activeBets.length, 1);
+    assert.equal(treeWithBets.activeBets[0].defaultRejected, "Flat $19/mo server-streamed Whisper/Realtime WebSocket SaaS");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

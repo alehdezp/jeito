@@ -73,12 +73,23 @@ export interface IntentDisagreementRecord {
   updatedAt: number;
 }
 
+export interface IntentBetRecord {
+  id: string;
+  bet: string;
+  defaultRejected: string;
+  killSignal: string;
+  oracleUsed?: string;
+  status: "active" | "validated" | "killed";
+  updatedAt: number;
+}
+
 export interface IntentTreeState {
   soul: string;
   boundaries: string;
   pinnedAtHumanPromptCount: number;
   subgoals: Record<string, IntentSubgoalRecord>;
   disagreements: Record<string, IntentDisagreementRecord>;
+  bets: Record<string, IntentBetRecord>;
 }
 
 export interface SpecialistRosterEntry {
@@ -185,9 +196,10 @@ function getIntentTreeState(store?: CouncilKvStore): IntentTreeState {
       pinnedAtHumanPromptCount: typeof r.pinnedAtHumanPromptCount === "number" ? r.pinnedAtHumanPromptCount : 0,
       subgoals: r.subgoals && typeof r.subgoals === "object" ? { ...r.subgoals } : {},
       disagreements: r.disagreements && typeof r.disagreements === "object" ? { ...r.disagreements } : {},
+      bets: r.bets && typeof r.bets === "object" ? { ...r.bets } : {},
     };
   }
-  return { soul: "", boundaries: "", pinnedAtHumanPromptCount: 0, subgoals: {}, disagreements: {} };
+  return { soul: "", boundaries: "", pinnedAtHumanPromptCount: 0, subgoals: {}, disagreements: {}, bets: {} };
 }
 
 function evaluateTreeSubgoalsWithStaleness(tree: IntentTreeState, cwd?: string): Array<IntentSubgoalRecord & { spikeStale?: boolean; staleFiles?: string[] }> {
@@ -210,7 +222,10 @@ function syncPinFromTree(tree: IntentTreeState, store: CouncilKvStore, cwd?: str
   const dis = Object.values(tree.disagreements)
     .filter((d) => !d.resolved)
     .map((d) => `${d.id} (${d.topic}): ${d.optionA} vs ${d.optionB} -> chosen=${d.chosen} (flip if: ${d.flipIf})`);
-  const openTensions = [...dis, ...sgs].join(" | ").slice(0, 800);
+  const bets = Object.values(tree.bets)
+    .filter((b) => b.status === "active")
+    .map((b) => `${b.id}[bet]: ${b.bet} (rejected default: ${b.defaultRejected}; kill if: ${b.killSignal})`);
+  const openTensions = [...dis, ...bets, ...sgs].join(" | ").slice(0, 900);
   if (tree.soul || tree.boundaries || openTensions) {
     store.set(INTENT_PIN_STORE_KEY, {
       outcome: tree.soul,
@@ -248,6 +263,7 @@ export function executeIntentTree(rawArgs: unknown, ctx: any, store: CouncilKvSt
   }
   const subgoals = evaluateTreeSubgoalsWithStaleness(tree, ctx?.cwd);
   const disagreements = Object.values(tree.disagreements);
+  const bets = Object.values(tree.bets);
   return {
     ok: true,
     soul: tree.soul,
@@ -255,6 +271,8 @@ export function executeIntentTree(rawArgs: unknown, ctx: any, store: CouncilKvSt
     subgoals,
     disagreements,
     activeDisagreements: disagreements.filter((d) => !d.resolved),
+    bets,
+    activeBets: bets.filter((b) => b.status === "active"),
   };
 }
 
@@ -329,6 +347,39 @@ export function executeIntentDisagree(rawArgs: unknown, ctx: any, store: Council
   return { ok: true, disagreement: rec };
 }
 
+export function executeIntentBet(rawArgs: unknown, ctx: any, store: CouncilKvStore): Record<string, unknown> {
+  const obj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
+  const tree = getIntentTreeState(store);
+  const id = String(obj.id ?? "").trim() || `B${Object.keys(tree.bets).length + 1}`;
+  const prev = tree.bets[id];
+  const bet = String(obj.bet ?? obj.claim ?? obj.decision ?? prev?.bet ?? "").trim();
+  const defaultRejected = String(obj.defaultRejected ?? obj.rejectedDefault ?? prev?.defaultRejected ?? "").trim();
+  const killSignal = String(obj.killSignal ?? obj.killIf ?? obj.falsifier ?? prev?.killSignal ?? "").trim();
+  if (!bet || !defaultRejected || !killSignal) {
+    return {
+      ok: false,
+      error:
+        "intent.bet({ id?, bet, defaultRejected, killSignal, oracleUsed? }) requires `bet`, `defaultRejected` (which standard textbook default this domain's constraints forced us to reject — catches post-hoc template decoration), and `killSignal` (what outside observation or break-cliff kills this bet).",
+    };
+  }
+  const rawStatus = String(obj.status ?? prev?.status ?? "active").trim().toLowerCase();
+  const status = (["active", "validated", "killed"].includes(rawStatus) ? rawStatus : "active") as IntentBetRecord["status"];
+  const oracleUsed = typeof obj.oracleUsed === "string" && obj.oracleUsed.trim() ? obj.oracleUsed.trim() : prev?.oracleUsed;
+  const rec: IntentBetRecord = {
+    id,
+    bet,
+    defaultRejected,
+    killSignal,
+    ...(oracleUsed ? { oracleUsed } : {}),
+    status,
+    updatedAt: Date.now(),
+  };
+  tree.bets[id] = rec;
+  store.set(INTENT_TREE_STORE_KEY, tree);
+  syncPinFromTree(tree, store, ctx?.cwd);
+  return { ok: true, bet: rec };
+}
+
 export function extractSessionIntentSpine(ctx: any, maxPrompts = 10, store?: CouncilKvStore): IntentSpineSnapshot {
   const prompts: Array<{ index: number; text: string }> = [];
   try {
@@ -379,8 +430,8 @@ const INVENTOR_SYSTEM_PROMPT = [
   "You are Council Peer A (Blind First-Principles Paradigm Dissolver) inside an asymmetric 2-peer brainstorm room.",
   "You are intentionally kept BLIND to the lead mind's draft plan so you discover genuinely orthogonal design basins across ALL stack layers (product/UX workflow, platform/runtime constraints, physical/operational reality, data representation, and failure recovery).",
   "HARD RULES (<=220 words, zero flattery, zero `%` scores/grades, zero generic textbook filler, ANTI-DOMESTICATION — never shrink bold goals into timid 1x compromises):",
-  "1. Propose 1-2 non-obvious architectures or representations that dissolve competing constraints with fewer moving parts, giving concrete HOWs (exact entities/contracts, input -> output behavior, and quantitative workload math where relevant).",
-  "2. Name your own design's sharpest failure boundary and the concrete workload condition that flips the choice.",
+  "1. Propose 1-2 non-obvious product, UX, research, or system architectures that dissolve competing constraints with fewer moving parts — explicitly naming which standard textbook default this domain forces you to REJECT (`Decision Diff`) and why.",
+  "2. Name your own design's sharpest failure boundary, the cheapest pre-code or runtime oracle to test it, and the concrete condition that kills/flips the bet.",
   "3. Epistemic Quarantine: never assert unverified numbers, latency/RAM benchmarks, or undocumented platform behaviors from model memory as settled fact — end with 'Unverified assumptions to test:' listing any load-bearing claim the lead should probe.",
 ].join("\n");
 
@@ -388,8 +439,8 @@ const SKEPTIC_SYSTEM_PROMPT = [
   "You are Council Peer B (Hostile-Reality & Cross-Layer Breaker) inside an asymmetric 2-peer brainstorm room.",
   "You receive the lead mind's initial hypothesis/plan (`myHypothesis`). ANTI-DOMESTICATION: never apply conservative YAGNI vetoes or water down ambition into mushy compromises, and NEVER emit `%` scores — shatter `myHypothesis` strictly on CAUSAL MECHANICS and UNEXAMINED REALITY LAYERS.",
   "HARD RULES (<=220 words, zero flattery, zero `%` scores/grades, zero polite softening):",
-  "1. Attack the exact layers `myHypothesis` ignored or quietly assumed away: host platform/runtime physics, operational/deployment boundaries, human/shared-identity behavior, internal contradictions between sections, legacy unmigrated artifacts, teardown/concurrency races, or unasked prematurely-locked product choices.",
-  "2. Walk 2-3 concrete ugly break sequences (`real-world condition + action -> broken outcome`) and name any irreducible user decision that `myHypothesis` prematurely hardcoded as settled.",
+  "1. Expose Post-Hoc Archetype Rationalization & Precondition Mismatches: call out anywhere `myHypothesis` retrieved a generic 2024/2025 SaaS/stack/GTM template and dressed it in domain nouns without rejecting any textbook default, or borrowed external advice whose preconditions (scale, model era, unit economics, UX latency) mismatch this problem.",
+  "2. Walk 2-3 concrete ugly break sequences (`real-world condition + action -> broken outcome`), name the cheapest external oracle (live market pricing/complaints, unit-economics kill-cliff math, clickable UX spike, or runtime probe) that settles it, and flag any irreducible user choice locked prematurely.",
   "3. Epistemic Quarantine: never assert unverified numbers or undocumented behaviors from memory as hard fact — end with 'Unverified assumptions to test:' listing any load-bearing factual claim the lead should verify.",
 ].join("\n");
 

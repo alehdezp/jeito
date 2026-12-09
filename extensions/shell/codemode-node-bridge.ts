@@ -2475,6 +2475,10 @@ if (SOCK && TOKEN) {
       const p = typeof a === "string" ? { topic: a, ...(opts && typeof opts === "object" ? opts : {}) } : (a && typeof a === "object" ? a : {});
       return await _rt("intent.disagree", p);
     },
+    async bet(a, opts = {}) {
+      const p = typeof a === "string" ? { bet: a, ...(opts && typeof opts === "object" ? opts : {}) } : (a && typeof a === "object" ? a : {});
+      return await _rt("intent.bet", p);
+    },
   };
   globalThis.council = globalThis.intent;
   globalThis.team = {
