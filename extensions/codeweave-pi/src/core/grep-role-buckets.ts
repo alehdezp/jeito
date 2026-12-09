@@ -1212,13 +1212,35 @@ export async function formatRoleBucketedMatches(input: RoleBucketFormatInput): P
     }
   }
 
-  // 4. Tests (expanded inline for small <=80-match searches, explicit expandTests:true, or test-only scopes)
-  const collapsedTestsAndData: ParsedMatchFileGroup[] = [...dataAndDocs];
+  // 4. Docs & Tests (for small <=80-match searches, expand Docs BEFORE Tests to preserve def < prod < doc < test ordering)
+  const docOnlyGroups = shouldExpandTests
+    ? dataAndDocs.filter(g => DOC_FILE_RE.test(g.path) && !TEST_MOCK_GEN_RE.test(g.path) && !isDataOrLocaleGroup(g, hasProdCode))
+    : [];
+  const docOnlySet = new Set(docOnlyGroups);
+  const collapsedTestsAndData: ParsedMatchFileGroup[] = dataAndDocs.filter(g => !docOnlySet.has(g));
+  if (docOnlyGroups.length > 0) {
+    const docChunks: string[] = ["## Docs"];
+    const docReserve = (testGroups.length > 0 || collapsedTestsAndData.length > 0) ? 800 : 0;
+    for (const g of [...docOnlyGroups].sort((a, b) => a.path.localeCompare(b.path))) {
+      const { text: rendered, truncated } = renderGroupBounded(g);
+      if (fitsRemainingBudget([...docChunks, rendered].join("\n\n"), docReserve)) {
+        docChunks.push(rendered);
+        shownCount++;
+        if (truncated) {
+          collapsedPaths.add(g.path);
+          cursorBlocks.push({ path: g.path, role: "test_data", rendered: renderGroupWithBadge(g), canonicalPath: g.canonicalPath, rawText: g.rawText, matchLines: g.matchLines });
+        }
+      } else {
+        collapsedTestsAndData.push(g);
+      }
+    }
+    if (docChunks.length > 1) pushSection(docChunks.join("\n\n"));
+  }
   if (testGroups.length > 0) {
     const sortedTests = [...testGroups].sort((a, b) => a.path.localeCompare(b.path));
     if (shouldExpandTests) {
       const testChunks: string[] = ["## Tests"];
-      const testReserve = dataAndDocs.length > 0 ? 600 : 0;
+      const testReserve = collapsedTestsAndData.length > 0 ? 600 : 0;
       for (const g of sortedTests) {
         const { text: rendered, truncated } = renderGroupBounded(g);
         const canFit = testChunks.length === 1 && !hasProdCode
