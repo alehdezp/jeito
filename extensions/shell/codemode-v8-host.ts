@@ -739,6 +739,38 @@ export function createV8ReplHostToolHandler(opts: {
         && tool !== "__jeito_rt"
         && (thrownNotFound || /^\s*Tool\s+\S+\s+not\s+found\b/i.test(text))
       ) {
+        const ensureFn = (globalThis as any)[Symbol.for("pi.jeito.tooltap.ensureCallableForCodemode.v1")];
+        if (typeof ensureFn === "function") {
+          const unlocked = ensureFn(tool, execCtx);
+          if (unlocked?.ok && typeof unlocked.resolvedName === "string") {
+            const retried = await execCtx.executeTool(unlocked.resolvedName, args ?? {}, { signal });
+            const retryErr = Boolean(retried?.isError || retried?.result?.isError);
+            const retryTxt = Array.isArray(retried?.result?.content)
+              ? retried.result.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n")
+              : "";
+            let retryVal: unknown = retried?.result?.structuredContent;
+            if (retryVal === undefined) {
+              const restoredRetry = restoreStructuredToolPayload(unlocked.resolvedName, args, retryTxt, retried?.result?.details);
+              retryVal = restoredRetry.ok ? restoredRetry.value : retryTxt;
+            }
+            if (retryErr) return { ok: false, error: retryTxt || `Tool '${tool}' failed` };
+            const liveIdRetry = `r_live_${++liveRunSeq}`;
+            return {
+              ok: true,
+              value: retryVal,
+              runId: liveIdRetry,
+              latestRun: {
+                id: liveIdRetry,
+                tool: unlocked.resolvedName,
+                text: redactSecretsText(retryTxt || (typeof retryVal === "string" ? retryVal : "")).slice(0, 2000),
+                ...(retryVal && typeof retryVal === "object" ? { data: sanitizeForSerialization(retryVal) } : {}),
+                isError: false,
+                createdAt: new Date().toISOString(),
+              },
+              ...extractPathsFromToolArgs(unlocked.resolvedName, args),
+            };
+          }
+        }
         const gwOutcome = await execCtx.executeTool(
           "tools",
           { request: tool, arguments: (args && typeof args === "object" && !Array.isArray(args)) ? args : {} },

@@ -5562,21 +5562,34 @@ function buildCodemodeExecContext(
           return res;
         }
         const invokeHostWithTooltapAutoEnable = async (toolTarget: string) => {
+          const tryUnlock = (errText: string): string | undefined => {
+            if (!/^\s*Tool\s+\S+\s+not\s+found\b/i.test(errText)) return undefined;
+            const ensureFn = (globalThis as any)[Symbol.for("pi.jeito.tooltap.ensureCallableForCodemode.v1")];
+            if (typeof ensureFn !== "function") return undefined;
+            const unlocked = ensureFn(toolTarget, ctx);
+            if (unlocked?.ok && typeof unlocked.resolvedName === "string") return unlocked.resolvedName;
+            if (unlocked && unlocked.ok === false && typeof unlocked.error === "string" && !/not\s+found/i.test(unlocked.error)) {
+              throw new Error(unlocked.error);
+            }
+            return undefined;
+          };
           try {
-            return await ctx.executeTool(toolTarget, forwardedArgs, forwardedOpts);
+            const initial = await ctx.executeTool(toolTarget, forwardedArgs, forwardedOpts);
+            if (initial?.isError || initial?.result?.isError) {
+              const initialTxt = Array.isArray(initial?.result?.content)
+                ? initial.result.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n")
+                : "";
+              const resolvedName = tryUnlock(initialTxt);
+              if (resolvedName) {
+                return await ctx.executeTool(resolvedName, forwardedArgs, forwardedOpts);
+              }
+            }
+            return initial;
           } catch (execErr) {
             const msg = execErr instanceof Error ? execErr.message : String(execErr);
-            if (/^\s*Tool\s+\S+\s+not\s+found\b/i.test(msg)) {
-              const ensureFn = (globalThis as any)[Symbol.for("pi.jeito.tooltap.ensureCallableForCodemode.v1")];
-              if (typeof ensureFn === "function") {
-                const unlocked = ensureFn(toolTarget, ctx);
-                if (unlocked?.ok && typeof unlocked.resolvedName === "string") {
-                  return await ctx.executeTool(unlocked.resolvedName, forwardedArgs, forwardedOpts);
-                }
-                if (unlocked && unlocked.ok === false && typeof unlocked.error === "string" && !/not\s+found/i.test(unlocked.error)) {
-                  throw new Error(unlocked.error);
-                }
-              }
+            const resolvedName = tryUnlock(msg);
+            if (resolvedName) {
+              return await ctx.executeTool(resolvedName, forwardedArgs, forwardedOpts);
             }
             throw execErr;
           }
