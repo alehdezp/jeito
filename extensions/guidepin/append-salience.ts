@@ -30,8 +30,8 @@ export const DUPLICATE_SPIN_REMINDER =
 
 export const STRATEGIC_IGNITION_REMINDER = [
   "[Zoom-Out Check] Goal is sacred; the initial sketch is Hypothesis #0, not a ceiling.",
-  "Don't rush to a closed textbook blueprint or passive pros/cons table — probe checkable facts first, reason openly through why, how, and why-not-the-other across genuinely viable paths, and surface weak points in your own leaning.",
-  "Hold commitment open where genuine trade-offs remain; commit crisply once evidence or scope settles the fork.",
+  "Anchor to the WHOLE-SESSION mission and unsolved horizon — never collapse onto only the latest message or domesticate ambition to match safe subagent critiques.",
+  "Evaluate every new sketch (including the user's or a subagent's) on deep logical WHY, spike checkable unknowns first, keep genuine disagreements open, and self-falsify your own boldest design before presenting or committing to it.",
 ].join("\n");
 
 export const ALIGNMENT_CHECK_REMINDER = [
