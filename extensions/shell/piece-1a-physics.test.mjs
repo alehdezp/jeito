@@ -51,6 +51,7 @@ async function loadRealQuickJsNative() {
       registerCommand() {},
       getThinkingLevel() { return "medium"; },
       getAllTools() { return []; },
+      getPendingNamespaces() { return []; },
     });
     return captured ?? null;
   } catch {

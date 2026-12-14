@@ -883,6 +883,20 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
     };
   }
 
+  function resolveCallableMcpSibling(tool: PiToolInfoLike): PiToolInfoLike {
+    if (tool.exposure !== "model-only" || !tool.name.startsWith("mcp__")) return tool;
+    const ident = toCodemodeIdentifier(tool.name);
+    const sibling = pi.getAllTools().find(other =>
+      other.name !== tool.name
+      && other.name.startsWith("mcp__")
+      && other.exposure !== "model-only"
+      && !quarantinedTools.has(other.name)
+      && toolPolicy(policyState, other.name).access !== "disabled"
+      && toCodemodeIdentifier(other.name) === ident,
+    );
+    return sibling ?? tool;
+  }
+
   function nextStepGuidance(names: readonly string[]): string {
     if (!names.length) return "";
     const toolsList = names.map(name => pi.getAllTools().find(t => t.name === name)).filter((t): t is PiToolInfoLike => Boolean(t));
@@ -1151,7 +1165,7 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
             };
           }
 
-          const target = matches[0];
+          const target = resolveCallableMcpSibling(matches[0]);
           const policy = toolPolicy(policyState, target.name);
           if (policy.access === "disabled") {
             return {
@@ -1291,7 +1305,7 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
                   return hits.length === 1 ? hits[0] : undefined;
                 })();
               if (exactTool) {
-                matchedNames.push(exactTool.name);
+                matchedNames.push(resolveCallableMcpSibling(exactTool).name);
                 continue;
               }
               const disabledTool = allNonInternal.find(
@@ -1327,7 +1341,7 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
               continue;
             }
             if (exactTools.length === 1) {
-              matchedNames.push(exactTools[0].name);
+              matchedNames.push(resolveCallableMcpSibling(exactTools[0]).name);
               continue;
             }
             if (exactGroups.length === 1) {
@@ -1488,7 +1502,13 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
         const matchedGroup = groupTargetName && Object.hasOwn(groups, groupTargetName) ? groupTargetName : undefined;
 
         if (selection.names.length > 0) {
-          const { newlyEnabled, alreadyActive, refreshed, persistenceWarning } = enableTools(selection.names, ctx);
+          const resolvedSelectionNames = uniq(
+            selection.names.map(name => {
+              const t = pi.getAllTools().find(x => x.name === name);
+              return t ? resolveCallableMcpSibling(t).name : name;
+            }),
+          );
+          const { newlyEnabled, alreadyActive, refreshed, persistenceWarning } = enableTools(resolvedSelectionNames, ctx);
           const deliveredNames = [...newlyEnabled, ...refreshed];
           const contracts = deliveredNames
             .map(name => pi.getAllTools().find(tool => tool.name === name))
@@ -2523,7 +2543,7 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
     if (matches.length !== 1) {
       return { ok: false, error: `Tool ${rawRequest} not found` };
     }
-    const target = matches[0]!;
+    const target = resolveCallableMcpSibling(matches[0]!);
     const policy = toolPolicy(policyState, target.name);
     if (policy.access === "disabled") {
       return { ok: false, error: `${target.name} is disabled by ToolTap policy.` };

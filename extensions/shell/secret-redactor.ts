@@ -42,11 +42,11 @@ const JSON_GENERIC_KEY_RE = /("key"\s*:\s*)"((?:\\.|[^"\\\r\n])+)"/g;
 // Strict ALL-UPPERCASE env assignments only (case-sensitive; catches AWS_SECRET_ACCESS_KEY, STRIPE_SECRET_KEY,
 // GITHUB_TOKEN, DATABASE_URL, CONNECTION_STRING while never mangling camelCase/lowercase monkey, primaryKey, maxTokens, author).
 const ENV_QUOTED_ASSIGNMENT_RE = new RegExp(
-  `((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?${UPPER_ENV_CREDENTIAL_KEY_NAMES}[ \\t]*=[ \\t]*)(["'])((?:\\\\.|[^"'\\\\\\r\\n])+)\\2`,
+  `((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?(?:(?:const|let|var)[ \\t]+)?${UPPER_ENV_CREDENTIAL_KEY_NAMES}[ \\t]*=[ \\t]*)(["'])((?:\\\\.|[^"'\\\\\\r\\n])+)\\2`,
   "gm",
 );
 const ENV_BARE_ASSIGNMENT_RE = new RegExp(
-  `((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?${UPPER_ENV_CREDENTIAL_KEY_NAMES}[ \\t]*=[ \\t]*)([^\\s"'#;,]+)`,
+  `((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?(?:(?:const|let|var)[ \\t]+)?${UPPER_ENV_CREDENTIAL_KEY_NAMES}[ \\t]*=[ \\t]*)([^\\s"'#;,]+)`,
   "gm",
 );
 
@@ -54,13 +54,23 @@ export const SENSITIVE_EXACT_OBJECT_KEY_RE = new RegExp(`^(?:${EXACT_JSON_CREDEN
 export const SENSITIVE_ENV_OBJECT_KEY_RE = new RegExp(`^${UPPER_ENV_CREDENTIAL_KEY_NAMES}$`);
 
 const SECRET_EXACT_NAMES = new Set([
-  "auth.json", "mcp.json", "models.json", "credentials.json",
+  "auth.json", "credentials.json",
   "secrets.json", "secrets.yaml", "secrets.yml",
   "vault.db", "vault.sqlite", "vault.sqlite3", "kubeconfig",
   ".npmrc", ".netrc", ".pypirc",
   "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 ]);
 const SECRET_DIR_SEGMENTS = new Set([".ssh", ".aws", ".gnupg", ".kube"]);
+const DOT_CONFIG_CREDENTIAL_PARENTS = new Set([
+  ".pi", ".claude", ".cursor", ".codex", ".config", ".mcp", ".gemini", ".agents", ".opencode",
+]);
+const DOT_CONFIG_SCOPED_SECRET_NAMES = new Set(["mcp.json", "models.json"]);
+const W3C_FETCH_CREDENTIALS_VALUES = new Set(["include", "same-origin", "omit"]);
+export const HARNESS_REDACTED_SENTINEL_RE = /\[REDACTED(?:_PRIVATE_KEY|\s+name=[^\]]+)?\]/;
+
+export function containsHarnessRedactedSentinel(text: string): boolean {
+  return typeof text === "string" && HARNESS_REDACTED_SENTINEL_RE.test(text);
+}
 
 const SYSTEM_SENSITIVE_PREFIXES = [
   "/etc",
@@ -172,6 +182,10 @@ export function isSecretWorkspacePath(filePath: string): boolean {
   const base = (segments[segments.length - 1] ?? cleanedPath).toLowerCase();
   if (base === ".env" || base.startsWith(".env.")) return true;
   if (SECRET_EXACT_NAMES.has(base)) return true;
+  if (DOT_CONFIG_SCOPED_SECRET_NAMES.has(base)) {
+    if (segments.length <= 1) return true;
+    if (segments.slice(0, -1).some((seg) => DOT_CONFIG_CREDENTIAL_PARENTS.has(seg.toLowerCase()))) return true;
+  }
   if (/\.(?:pem|key|p12|pfx|jks)$/.test(base)) return true;
   return false;
 }
@@ -204,6 +218,8 @@ export function commandTargetsCredentialFile(command: string): boolean {
 
 export function redactSecretsText(text: string, options: { credentialFile?: boolean } = {}): string {
   if (typeof text !== "string" || !text) return text;
+  const isW3cCredentialsMode = (prefix: string, val: string): boolean =>
+    /\bcredentials\b/i.test(prefix) && W3C_FETCH_CREDENTIALS_VALUES.has(val.trim().toLowerCase());
   let out = text
     .replace(PEM_PRIVATE_KEY_RE, "[REDACTED_PRIVATE_KEY]")
     .replace(CONTEXTUAL_SK_TOKEN_RE, "$1[REDACTED]")
@@ -211,13 +227,13 @@ export function redactSecretsText(text: string, options: { credentialFile?: bool
     .replace(GOOGLE_OAUTH_TOKEN_RE, "[REDACTED]")
     .replace(BEARER_RE, "$1[REDACTED]")
     .replace(JSON_CREDENTIAL_KEY_RE, (full, prefix, val) => (
-      val === "[REDACTED]" ? full : `${prefix}"[REDACTED]"`
+      val === "[REDACTED]" || isW3cCredentialsMode(prefix, val) ? full : `${prefix}"[REDACTED]"`
     ))
     .replace(JSON_ENV_CREDENTIAL_KEY_RE, (full, prefix, val) => (
       val === "[REDACTED]" ? full : `${prefix}"[REDACTED]"`
     ))
     .replace(JS_INSPECT_CREDENTIAL_KEY_RE, (full, prefix, quote, val) => (
-      val === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`
+      val === "[REDACTED]" || isW3cCredentialsMode(prefix, val) ? full : `${prefix}${quote}[REDACTED]${quote}`
     ))
     .replace(JS_INSPECT_ENV_CREDENTIAL_KEY_RE, (full, prefix, quote, val) => (
       val === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`
@@ -237,6 +253,33 @@ export function redactSecretsText(text: string, options: { credentialFile?: bool
     ));
   }
   return out;
+}
+
+/**
+ * Redact actual embedded secret values (PEM private keys, sk-/ghp_/AKIA/AIza/ya29 token literals,
+ * Bearer tokens, and ALL-UPPERCASE env assignments) without mangling normal source-code JS/TS/Python
+ * object properties like `credentials: 'include'`, `accessToken: 'test-token'`, or UI labels.
+ */
+export function redactSourceSafeSecretsText(text: string): string {
+  if (typeof text !== "string" || !text) return text;
+  return text
+    .replace(PEM_PRIVATE_KEY_RE, "[REDACTED_PRIVATE_KEY]")
+    .replace(CONTEXTUAL_SK_TOKEN_RE, "$1[REDACTED]")
+    .replace(KNOWN_TOKEN_PREFIX_RE, "[REDACTED]")
+    .replace(GOOGLE_OAUTH_TOKEN_RE, "[REDACTED]")
+    .replace(BEARER_RE, "$1[REDACTED]")
+    .replace(JSON_ENV_CREDENTIAL_KEY_RE, (full, prefix, val) => (
+      val === "[REDACTED]" ? full : `${prefix}"[REDACTED]"`
+    ))
+    .replace(JS_INSPECT_ENV_CREDENTIAL_KEY_RE, (full, prefix, quote, val) => (
+      val === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`
+    ))
+    .replace(ENV_QUOTED_ASSIGNMENT_RE, (full, prefix, quote, val) => (
+      val.trim() === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`
+    ))
+    .replace(ENV_BARE_ASSIGNMENT_RE, (full, prefix, val) => (
+      val === "[REDACTED]" ? full : `${prefix}[REDACTED]`
+    ));
 }
 
 export function redactSecretsValue<T>(value: T, seen = new WeakSet<object>()): T {

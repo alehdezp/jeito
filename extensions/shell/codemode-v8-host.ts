@@ -709,10 +709,21 @@ export function createV8ReplHostToolHandler(opts: {
         return { ok: false, error: `Host tool '${tool}' unavailable (ctx.executeTool missing)` };
       }
       if (callKey) capabilityLedger?.record(callKey, tool);
+      const CWD_ACCEPTING_TOOLS = new Set(["bash", "read", "grep", "find", "ls", "refs", "diff", "docs_search", "edit", "write", "lsp_validate"]);
+      const effectiveArgs = (
+        cwd
+        && CWD_ACCEPTING_TOOLS.has(tool)
+        && args
+        && typeof args === "object"
+        && !Array.isArray(args)
+        && (args as Record<string, unknown>).cwd === undefined
+      )
+        ? { ...(args as Record<string, unknown>), cwd }
+        : (args ?? {});
       let outcome: any;
       let thrownNotFound = false;
       try {
-        outcome = await execCtx.executeTool(tool, args ?? {}, { signal });
+        outcome = await execCtx.executeTool(tool, effectiveArgs, { signal });
       } catch (execErr) {
         const errMsg = execErr instanceof Error ? execErr.message : String(execErr);
         if (/^\s*Tool\s+\S+\s+not\s+found\b/i.test(errMsg)) {
@@ -743,7 +754,7 @@ export function createV8ReplHostToolHandler(opts: {
         if (typeof ensureFn === "function") {
           const unlocked = ensureFn(tool, execCtx);
           if (unlocked?.ok && typeof unlocked.resolvedName === "string") {
-            const retried = await execCtx.executeTool(unlocked.resolvedName, args ?? {}, { signal });
+            const retried = await execCtx.executeTool(unlocked.resolvedName, effectiveArgs, { signal });
             const retryErr = Boolean(retried?.isError || retried?.result?.isError);
             const retryTxt = Array.isArray(retried?.result?.content)
               ? retried.result.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n")
@@ -773,7 +784,7 @@ export function createV8ReplHostToolHandler(opts: {
         }
         const gwOutcome = await execCtx.executeTool(
           "tools",
-          { request: tool, arguments: (args && typeof args === "object" && !Array.isArray(args)) ? args : {} },
+          { request: tool, arguments: (effectiveArgs && typeof effectiveArgs === "object" && !Array.isArray(effectiveArgs)) ? effectiveArgs : {} },
           { signal },
         );
         const gwText = Array.isArray(gwOutcome?.result?.content)
@@ -1167,6 +1178,13 @@ export function formatV8ReplResult(
   }
 
   const forwardedImages: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  if (Array.isArray((evalRes as any).images)) {
+    for (const img of (evalRes as any).images) {
+      if (img && typeof img === "object" && typeof img.data === "string" && typeof img.mimeType === "string") {
+        forwardedImages.push({ type: "image", data: img.data, mimeType: img.mimeType });
+      }
+    }
+  }
   const rawSafeValue = evalRes.value !== undefined ? sanitizeForSerialization(evalRes.value) : undefined;
   const safeValue = rawSafeValue !== undefined ? extractForwardedImagesFromValue(rawSafeValue, forwardedImages) : undefined;
   const logsText = evalRes.logs.join("\n");

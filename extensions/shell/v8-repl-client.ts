@@ -141,7 +141,7 @@ export class V8ReplClient {
     this.allowedReadRoots = opts.allowedReadRoots ?? [];
     this.allowSessionWrite = opts.allowSessionWrite !== false;
     this.extraEnv = opts.env;
-    this.softMemoryLimitMB = opts.softMemoryLimitMB ?? 512;
+    this.softMemoryLimitMB = opts.softMemoryLimitMB ?? 1536;
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 30_000;
     this.startupTimeoutMs = opts.startupTimeoutMs ?? 10_000;
     this.toolHandler = opts.toolHandler;
@@ -175,9 +175,8 @@ export class V8ReplClient {
       : "--experimental-strip-types";
     const args: string[] = [
       "--no-warnings",
-      "--memory-saver-mode",
-      "--max-semi-space-size=16",
-      "--max-old-space-size=512",
+      "--max-semi-space-size=32",
+      "--max-old-space-size=2048",
       tsFlag,
     ];
     // Never pass restrictive `--permission --allow-fs-read=<cwd-only>` flags that crash

@@ -4,10 +4,12 @@ import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, 
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import { StringDecoder } from "node:string_decoder";
 import { isSecretWorkspacePath, isSensitiveSystemPath, redactSecretsText } from "./secret-redactor.ts";
 const MAX_SCAN_DEPTH = 3;
 const HEADER_PEEK_BYTES = 8 * 1024;
-const MAX_JSONL_BYTES = 32 * 1024 * 1024;
+const MAX_JSONL_BYTES = 512 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 256 * 1024;
 const ERROR_TEXT_RE = /\b(?:EXIT\s+[1-9]\d*|Error:|TypeError:|SyntaxError:|ReferenceError:|Traceback|FAIL\b|FAILED\b|panic:|fatal:)/;
 const ERROR_TEXT_TOOLS = new Set(["bash", "jobs", "codemode", "edit", "write", "lsp_validate"]);
 function isErrorTextEligibleTool(toolName: string): boolean {
@@ -390,20 +392,46 @@ function extractHookInjectionsFromText(text: string): string[] {
   return hits;
 }
 
-function readSessionLines(filePath: string): { lines: string[]; sizeBytes: number } {
+function iterateSessionLines(filePath: string): { sizeBytes: number; iter: Iterable<[number, string]> } {
   const st = statSync(filePath);
   if (st.size > MAX_JSONL_BYTES) {
     throw new Error(`Session file exceeds ${MAX_JSONL_BYTES} byte safety cap (${st.size} bytes)`);
   }
-  const raw = readFileSync(filePath, "utf8");
-  const lines = raw.split(/\r?\n/);
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  return { lines, sizeBytes: st.size };
+  function* gen(): Generator<[number, string], void, undefined> {
+    const fd = openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    const decoder = new StringDecoder("utf8");
+    let carry = "";
+    let lineIdx = 0;
+    try {
+      while (true) {
+        const bytesRead = readSync(fd, buf, 0, STREAM_CHUNK_BYTES, null);
+        if (bytesRead <= 0) break;
+        carry += decoder.write(buf.subarray(0, bytesRead));
+        let nl = carry.indexOf("\n");
+        while (nl !== -1) {
+          let line = carry.slice(0, nl);
+          if (line.endsWith("\r")) line = line.slice(0, -1);
+          yield [lineIdx++, line];
+          carry = carry.slice(nl + 1);
+          nl = carry.indexOf("\n");
+        }
+      }
+      carry += decoder.end();
+      if (carry.length > 0) {
+        if (carry.endsWith("\r")) carry = carry.slice(0, -1);
+        yield [lineIdx++, carry];
+      }
+    } finally {
+      try { closeSync(fd); } catch {}
+    }
+  }
+  return { sizeBytes: st.size, iter: gen() };
 }
 
 export function digestSession(pathOrId: string, opts?: { rootDir?: string; cwd?: string }): SessionDigest {
   const filePath = resolveSessionFile(pathOrId, opts);
-  const { lines, sizeBytes } = readSessionLines(filePath);
+  const { iter, sizeBytes } = iterateSessionLines(filePath);
 
   let id = basename(filePath).replace(/\.jsonl$/, "");
   let cwd: string | undefined;
@@ -420,9 +448,10 @@ export function digestSession(pathOrId: string, opts?: { rootDir?: string; cwd?:
   const toolCountsMap = new Map<string, number>();
   const toolCallNamesById = new Map<string, string>();
   const errorsPreview: SessionErrorEntry[] = [];
+  let totalLines = 0;
 
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i]!;
+  for (const [i, rawLine] of iter) {
+    totalLines++;
     if (!rawLine.trim()) continue;
     let entry: any;
     try {
@@ -497,7 +526,7 @@ export function digestSession(pathOrId: string, opts?: { rootDir?: string; cwd?:
     ...(model ? { model } : {}),
     ...(timestamp ? { timestamp } : {}),
     sizeBytes,
-    totalLines: lines.length,
+    totalLines,
     parseErrors,
     turns,
     userMessages,
@@ -516,7 +545,7 @@ export function extractSessionErrors(
   opts: { limit?: number; tool?: string; rootDir?: string; cwd?: string } = {},
 ): { ok: true; id: string; path: string; totalErrors: number; errors: SessionErrorEntry[] } {
   const filePath = resolveSessionFile(pathOrId, opts);
-  const { lines } = readSessionLines(filePath);
+  const { iter } = iterateSessionLines(filePath);
   const limit = Math.max(1, Math.min(200, Math.floor(Number(opts.limit) || 50)));
   const toolFilter = typeof opts.tool === "string" && opts.tool.trim() ? opts.tool.trim().toLowerCase() : "";
 
@@ -526,8 +555,7 @@ export function extractSessionErrors(
   const toolCallNamesById = new Map<string, string>();
   const errors: SessionErrorEntry[] = [];
 
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i]!;
+  for (const [i, rawLine] of iter) {
     if (!rawLine.trim()) continue;
     let entry: any;
     try { entry = JSON.parse(rawLine); } catch { continue; }
@@ -585,7 +613,7 @@ export function readSessionTurns(
   } = {},
 ): { ok: true; id: string; path: string; totalTurns: number; turns: SessionTurnEntry[] } {
   const filePath = resolveSessionFile(pathOrId, opts);
-  const { lines } = readSessionLines(filePath);
+  const { iter } = iterateSessionLines(filePath);
   const from = Math.max(1, Math.floor(Number(opts.from) || 1));
   const limit = Math.max(1, Math.min(200, Math.floor(Number(opts.limit) || 40)));
   const to = opts.to !== undefined ? Math.max(from, Math.floor(Number(opts.to))) : Number.MAX_SAFE_INTEGER;
@@ -602,8 +630,7 @@ export function readSessionTurns(
   const assistantTurnByCallId = new Map<string, SessionTurnEntry>();
   const out: SessionTurnEntry[] = [];
 
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i]!;
+  for (const [i, rawLine] of iter) {
     if (!rawLine.trim()) continue;
     let entry: any;
     try { entry = JSON.parse(rawLine); } catch { continue; }
@@ -1955,7 +1982,7 @@ export function xraySession(
     filePath = hit.path;
   }
 
-  const { lines } = readSessionLines(filePath);
+  const { iter } = iterateSessionLines(filePath);
   const from = Math.max(1, Math.floor(Number(opts.from) || 1));
   const limit = Math.max(1, Math.min(200, Math.floor(Number(opts.limit) || 60)));
   const to = opts.to !== undefined ? Math.max(from, Math.floor(Number(opts.to))) : Number.MAX_SAFE_INTEGER;
@@ -1975,8 +2002,7 @@ export function xraySession(
   const xrayTurns: SessionXrayTurn[] = [];
   const assistantTurnRecords: Array<{ turn: number; replyText: string; shiftSentences: string[]; record?: SessionXrayTurn }> = [];
 
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i]!;
+  for (const [i, rawLine] of iter) {
     if (!rawLine.trim()) continue;
     let entry: any;
     try { entry = JSON.parse(rawLine); } catch { continue; }

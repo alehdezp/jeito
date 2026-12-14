@@ -77,7 +77,7 @@ import {
 } from "./codemode-probe.ts";
 import { runTrace, runTraceDiff } from "./v8-trace-engine.ts";
 import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, peekSession, readSessionTurns, xraySession } from "./codemode-sessions.ts";
-import { isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveKeyName, isSensitiveSystemPath, redactSecretsText, redactSecretsValue } from "./secret-redactor.ts";
+import { containsHarnessRedactedSentinel, isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveKeyName, isSensitiveSystemPath, redactSecretsText, redactSecretsValue, redactSourceSafeSecretsText } from "./secret-redactor.ts";
 import { getLabDiff, getLabStatus, isLabCwdSpec, listLabs, promoteLabAsync, resetLab, resolveLabSessionId, syncLabAsync } from "./lab-workspace.ts";
 import { buildLabClientJsSnippet, buildOrganPreludeRegexes } from "./organ-contracts.ts";
 
@@ -2160,7 +2160,7 @@ export function registerShellBridgeOps(options: {
         return { ok: false, error: `File exceeds ${FS_READ_JSON_MAX_BYTES} byte limit (${st.size} bytes): ${args?.path}` };
       }
       const raw = readFileSync(resolved.target, "utf8");
-      return { ok: true, text: redactSecretsText(raw) };
+      return { ok: true, text: redactSourceSafeSecretsText(raw) };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -2397,6 +2397,20 @@ export function registerShellBridgeOps(options: {
       const content = args.content;
       const baseCwd = ctx?.cwd ? String(ctx.cwd) : process.cwd();
       const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd, { restricted: isRestricted(ctx), ctx });
+      if (args?.allowRedacted !== true && containsHarnessRedactedSentinel(content)) {
+        let preExistingRedacted = false;
+        try {
+          if (existsSync(checked.absPath) && statSync(checked.absPath).isFile()) {
+            preExistingRedacted = containsHarnessRedactedSentinel(readFileSync(checked.absPath, "utf8"));
+          }
+        } catch {}
+        if (!preExistingRedacted) {
+          return {
+            ok: false,
+            error: `fs.write refused: content for '${rawPath}' contains a harness '[REDACTED]' sentinel that was not in the original file (preventing accidental source corruption). Pass { allowRedacted: true } if intentional.`,
+          };
+        }
+      }
       mkdirSync(dirname(checked.absPath), { recursive: true });
       const tmpPath = `${checked.absPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
       try {
@@ -4462,6 +4476,29 @@ function buildNodeHelperImportsAndPreamble(opts?: NotebookInjectionOptions): {
   }
 
   const preambleParts: string[] = [];
+  const NODE_AMBIENT_STDLIB_SPECS: ReadonlyArray<readonly [string, string]> = [
+    ["path", "(await import('node:path')).default"],
+    ["join", "(await import('node:path')).join"],
+    ["resolve", "(await import('node:path')).resolve"],
+    ["dirname", "(await import('node:path')).dirname"],
+    ["basename", "(await import('node:path')).basename"],
+    ["extname", "(await import('node:path')).extname"],
+    ["relative", "(await import('node:path')).relative"],
+    ["os", "(await import('node:os')).default"],
+    ["tmpdir", "(await import('node:os')).tmpdir"],
+    ["homedir", "(await import('node:os')).homedir"],
+    ["crypto", "(await import('node:crypto'))"],
+    ["createHash", "(await import('node:crypto')).createHash"],
+    ["url", "(await import('node:url'))"],
+    ["assert", "(await import('node:assert/strict')).default"],
+    ["readFileSync", "(await import('node:fs')).readFileSync"],
+  ];
+  const carriedNames = new Set(carried.map((b) => b.name));
+  for (const [stdName, stdExpr] of NODE_AMBIENT_STDLIB_SPECS) {
+    if (!userBindings.has(stdName) && !carriedNames.has(stdName)) {
+      preambleParts.push(`if(typeof globalThis.${stdName}==="undefined")globalThis.${stdName}=${stdExpr};`);
+    }
+  }
   if (carried.length > 0) {
     for (const b of carried) {
       preambleParts.push(`let ${b.name}=globalThis.__jeito_nb_in[${JSON.stringify(b.name)}];`);
@@ -5484,12 +5521,30 @@ function buildCodemodeExecContext(
         if (typeof ctx.executeTool !== "function") {
           throw new Error(`Host ctx.executeTool unavailable for tool '${name}'`);
         }
-        const forwardedArgs = opts.cwdOverride && name === "bash" && args && typeof args === "object" && args.cwd === undefined
+        const CWD_ACCEPTING_SUBTOOLS = new Set(["bash", "read", "grep", "find", "ls", "refs", "diff", "docs_search", "edit", "write", "lsp_validate"]);
+        const forwardedArgs = (
+          opts.cwdOverride
+          && CWD_ACCEPTING_SUBTOOLS.has(name)
+          && args
+          && typeof args === "object"
+          && !Array.isArray(args)
+          && args.cwd === undefined
+        )
           ? { ...args, cwd: opts.cwdOverride }
           : args;
         const forwardedOpts = opts.cwdOverride
-          ? { ...callOpts, cwd: opts.cwdOverride, insideCodemode: true }
-          : { ...callOpts, insideCodemode: true };
+          ? { ...callOpts, cwd: opts.cwdOverride, insideCodemode: true, ...(opts.rootId ? { parentToolCallId: opts.rootId } : {}) }
+          : { ...callOpts, insideCodemode: true, ...(opts.rootId ? { parentToolCallId: opts.rootId } : {}) };
+        const executeWithSubcallDepth = async (toolTarget: string) => {
+          const SUBCALL_DEPTH_SYM = Symbol.for("pi.jeito.activeCodemodeSubcallDepth.v1");
+          const gAny = globalThis as Record<symbol, any>;
+          gAny[SUBCALL_DEPTH_SYM] = Number(gAny[SUBCALL_DEPTH_SYM] ?? 0) + 1;
+          try {
+            return await ctx.executeTool(toolTarget, forwardedArgs, forwardedOpts);
+          } finally {
+            gAny[SUBCALL_DEPTH_SYM] = Math.max(0, Number(gAny[SUBCALL_DEPTH_SYM] ?? 1) - 1);
+          }
+        };
         const SKIP_SUBCALL_FRAME_TOOLS = new Set(["codemode", "compress", "decompress", "acp_status", "search_context"]);
         const recordSubCallFrame = (toolName: string, callArgs: any, toolRes: any) => {
           if (!opts.evidenceStore || SKIP_SUBCALL_FRAME_TOOLS.has(toolName)) return;
@@ -5551,7 +5606,7 @@ function buildCodemodeExecContext(
               return hit.result;
             }
           }
-          const res = await ctx.executeTool(name, forwardedArgs, forwardedOpts);
+          const res = await executeWithSubcallDepth(name);
           if (res?.result?.structuredContent) {
             recordLastStructuredPayload(name, forwardedArgs, res.result.structuredContent);
           }
@@ -5574,14 +5629,14 @@ function buildCodemodeExecContext(
             return undefined;
           };
           try {
-            const initial = await ctx.executeTool(toolTarget, forwardedArgs, forwardedOpts);
+            const initial = await executeWithSubcallDepth(toolTarget);
             if (initial?.isError || initial?.result?.isError) {
               const initialTxt = Array.isArray(initial?.result?.content)
                 ? initial.result.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n")
                 : "";
               const resolvedName = tryUnlock(initialTxt);
               if (resolvedName) {
-                return await ctx.executeTool(resolvedName, forwardedArgs, forwardedOpts);
+                return await executeWithSubcallDepth(resolvedName);
               }
             }
             return initial;
@@ -7058,15 +7113,23 @@ export function createCodemodeAdapter(native: any, session: any, options: {
           : { __jeitoRegisteredTools: options.getRegisteredTools };
         const sessionSnapshot = buildLiveSessionSnapshot(ctxWithCatalog, evidenceStore, sharedStore.dir);
 
-        const evalRes = await repl.eval(codeToRun, {
-          filename: cellId ? `${cellId}.ts` : "cell.ts",
-          cwd: resolvedEffectiveCwd,
-          timeoutMs: effectiveTimeoutMs,
-          data: effectiveData,
-          runId: cellId,
-          sessionSnapshot,
-          ...(excludedToolsNow.length > 0 ? { excludedTools: excludedToolsNow } : {}),
-        });
+        const SUBCALL_DEPTH_SYM = Symbol.for("pi.jeito.activeCodemodeSubcallDepth.v1");
+        const gAny = globalThis as Record<symbol, any>;
+        gAny[SUBCALL_DEPTH_SYM] = Number(gAny[SUBCALL_DEPTH_SYM] ?? 0) + 1;
+        let evalRes: Awaited<ReturnType<typeof repl.eval>>;
+        try {
+          evalRes = await repl.eval(codeToRun, {
+            filename: cellId ? `${cellId}.ts` : "cell.ts",
+            cwd: resolvedEffectiveCwd,
+            timeoutMs: effectiveTimeoutMs,
+            data: effectiveData,
+            runId: cellId,
+            sessionSnapshot,
+            ...(excludedToolsNow.length > 0 ? { excludedTools: excludedToolsNow } : {}),
+          });
+        } finally {
+          gAny[SUBCALL_DEPTH_SYM] = Math.max(0, Number(gAny[SUBCALL_DEPTH_SYM] ?? 1) - 1);
+        }
         const subCallLsp = subCallLspCollector.snapshot();
         const subCallVerifyOk = subCallVerifyCollector.snapshot();
         const formatted = formatV8ReplResult(evalRes, {
@@ -7096,6 +7159,14 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         const savedHelpers = persistExportedHelpers();
         applyPostRunMetadata(formatted, cellId, savedHelpers);
         const wsExtra: string[] = [];
+        const sessionBaseCwd = ctx?.cwd ? resolve(String(ctx.cwd)) : process.cwd();
+        if (cwdOverride && resolve(resolvedEffectiveCwd) !== sessionBaseCwd) {
+          let wtSha = "";
+          try {
+            wtSha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: resolvedEffectiveCwd, encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] }).trim();
+          } catch {}
+          wsExtra.push(`[cwd: ${basename(resolvedEffectiveCwd)}${wtSha ? `@${wtSha}` : ""} (${resolvedEffectiveCwd})]`);
+        }
         if (!announcedWsLibsCwds.has(resolvedEffectiveCwd)) {
           announcedWsLibsCwds.add(resolvedEffectiveCwd);
           try {
@@ -7131,6 +7202,43 @@ export function createCodemodeAdapter(native: any, session: any, options: {
 
       if (effectiveInterpreter === "v8" && background) {
         effectiveInterpreter = "node";
+        try {
+          const v8SnapPath = join(sharedStore.dir, "v8-heap-snapshot.json");
+          if (existsSync(v8SnapPath)) {
+            const parsedV8 = JSON.parse(readFileSync(v8SnapPath, "utf8"));
+            if (Array.isArray(parsedV8?.entries)) {
+              const existingNames = new Set(carriedBindings.map((b) => b.name));
+              for (const ent of parsedV8.entries) {
+                const bName = typeof ent?.name === "string" ? ent.name : "";
+                if (!bName || existingNames.has(bName) || userImportBindings.has(bName)) continue;
+                existingNames.add(bName);
+                const valBytes = Buffer.byteLength(JSON.stringify(ent.value) ?? "0", "utf8");
+                carriedBindings.push({
+                  name: bName,
+                  value: ent.value,
+                  cellId: typeof ent.definingRunId === "string" ? ent.definingRunId : "v8-heap",
+                  bytes: valBytes,
+                  stale: false,
+                });
+              }
+            }
+          }
+          const benchDir = join(sharedStore.dir, "bench");
+          if (existsSync(benchDir)) {
+            const existingHelperNames = new Set(autoImportEntries.map((e) => e.lens.name));
+            for (const f of readdirSync(benchDir)) {
+              if (!f.endsWith(".ts")) continue;
+              const fnName = f.slice(0, -3);
+              if (!/^[A-Za-z_$][\w$]*$/.test(fnName) || existingHelperNames.has(fnName) || userImportBindings.has(fnName)) continue;
+              const fnSrc = readFileSync(join(benchDir, f), "utf8").replace(/^\s*export\s+/, "");
+              existingHelperNames.add(fnName);
+              autoImportEntries.push({
+                lens: { name: fnName, code: fnSrc, imports: [], importBindings: [], updatedAt: Date.now() } as any,
+                firstUseWorkspace: false,
+              });
+            }
+          }
+        } catch {}
       }
 
       if (effectiveInterpreter === "node" || effectiveInterpreter === "python3") {

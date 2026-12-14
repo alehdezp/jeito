@@ -288,8 +288,18 @@ function parseJsonOrJsonlText(raw: string, pathHint = ""): unknown {
 }
 
 /** Strip line/symbol/raw selectors from a read path like `src/huge.json:1..40` or `src/huge.json:full`. */
-function stripReadSelector(rawPath: string): { barePath: string; hasPartialSelector: boolean } {
+function stripReadSelector(rawPath: string): { barePath: string; hasPartialSelector: boolean; lineRange?: { start: number; end?: number } } {
   const s = rawPath.trim();
+  const rangeMatch = /^(.+?):L?(\d+)(?:(?:\.\.|-)L?(\d+)|(\+)(\d+)|(-))?(?::raw)?$/i.exec(s);
+  if (rangeMatch && rangeMatch[1]) {
+    const start = Math.max(1, Number(rangeMatch[2]));
+    let end: number | undefined;
+    if (rangeMatch[3] !== undefined) end = Math.max(start, Number(rangeMatch[3]));
+    else if (rangeMatch[4] === "+" && rangeMatch[5] !== undefined) end = start + Math.max(1, Number(rangeMatch[5])) - 1;
+    else if (rangeMatch[6] === "-") end = undefined;
+    else end = start;
+    return { barePath: rangeMatch[1], hasPartialSelector: true, lineRange: { start, end } };
+  }
   const m = /^(.+?)(?::(\d+(?:\.\.|-|\+)\d*|::.+|:full|:raw))(?::raw)?$/i.exec(s);
   if (m && m[1]) {
     const sel = m[2] || "";
@@ -313,9 +323,16 @@ function readUnclippedTextForReadResult(
 ): string | undefined {
   const pathStr = typeof self.path === "string" ? self.path.trim() : "";
   if (!pathStr) return undefined;
-  const { barePath, hasPartialSelector } = stripReadSelector(pathStr);
-  if (hasPartialSelector || !barePath) return undefined;
-  return readSafeDiskFile(barePath, opts);
+  const { barePath, hasPartialSelector, lineRange } = stripReadSelector(pathStr);
+  if (!barePath) return undefined;
+  if (hasPartialSelector && !lineRange) return undefined;
+  const fullDisk = readSafeDiskFile(barePath, opts);
+  if (typeof fullDisk !== "string") return undefined;
+  if (!lineRange) return fullDisk;
+  const allLines = splitLogicalLines(fullDisk);
+  const startIdx = Math.max(0, lineRange.start - 1);
+  const endIdx = lineRange.end !== undefined ? Math.min(allLines.length, lineRange.end) : allLines.length;
+  return allLines.slice(startIdx, endIdx).join("\n");
 }
 
 function readSafeDiskFile(
@@ -425,10 +442,47 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
   if (!hasRaw && !hasText) return obj;
 
   const getSource = (self: Record<string, unknown>): string => {
-    if (typeof self.rawText === "string") return self.rawText;
+    const textVal = typeof self.text === "string" ? self.text : "";
+    const acpTruncated = textVal.includes("[ACP guardrail:") || textVal.includes("The whole file is too large to show") || textVal.includes("The whole file was not delivered");
+    const needsDiskFallback =
+      typeof self.rawText !== "string"
+      || self.rawText.length === 0
+      || self.summarized === true
+      || self.complete === false
+      || acpTruncated;
+    if (needsDiskFallback) {
+      const diskRaw = readUnclippedTextForReadResult(self, opts);
+      if (typeof diskRaw === "string" && diskRaw.length > 0) return diskRaw;
+    }
+    if (typeof self.rawText === "string" && self.rawText.length > 0) return self.rawText;
     if (typeof self.text === "string") return self.text;
     return "";
   };
+  const existingRawVal = typeof rec.rawText === "string" ? rec.rawText : undefined;
+  const needsLazyRawGetter =
+    existingRawVal === undefined
+    || existingRawVal.length === 0
+    || rec.summarized === true
+    || rec.complete === false
+    || (typeof rec.text === "string" && (rec.text.includes("[ACP guardrail:") || rec.text.includes("The whole file is too large to show") || rec.text.includes("The whole file was not delivered")));
+  if (needsLazyRawGetter) {
+    let lazyRawCache: string | undefined;
+    try {
+      Object.defineProperty(rec, "rawText", {
+        enumerable: false,
+        configurable: true,
+        get(this: Record<string, unknown>) {
+          if (lazyRawCache !== undefined) return lazyRawCache;
+          const diskRaw = readUnclippedTextForReadResult(this, opts);
+          if (typeof diskRaw === "string") {
+            lazyRawCache = diskRaw;
+            return diskRaw;
+          }
+          return existingRawVal ?? "";
+        },
+      });
+    } catch {}
+  }
   let cachedSrc: string | undefined;
   let cachedLines: string[] | undefined;
   const getLines = (self: Record<string, unknown>): string[] => {
@@ -509,6 +563,30 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
   defineNonEnum(rec, "slice", {
     value(this: Record<string, unknown>, start?: number, end?: number) {
       return getLines(this).slice(start, end);
+    },
+  });
+  defineNonEnum(rec, "section", {
+    value(this: Record<string, unknown>, headingQuery: string) {
+      const needle = String(headingQuery ?? "").trim().toLowerCase();
+      if (!needle) return "";
+      const all = getLines(this);
+      let startIdx = -1;
+      let startDepth = 0;
+      for (let idx = 0; idx < all.length; idx++) {
+        const m = /^(#{1,6})\s+(.+)$/.exec(all[idx]!);
+        if (!m) continue;
+        const depth = m[1]!.length;
+        const headingText = m[2]!.trim().toLowerCase();
+        if (startIdx === -1) {
+          if (headingText.includes(needle)) {
+            startIdx = idx;
+            startDepth = depth;
+          }
+        } else if (depth <= startDepth) {
+          return all.slice(startIdx, idx).join("\n");
+        }
+      }
+      return startIdx >= 0 ? all.slice(startIdx).join("\n") : "";
     },
   });
   defineNonEnum(rec, Symbol.iterator, {

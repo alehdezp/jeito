@@ -1753,7 +1753,21 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           markInnerRecorded("read");
         }
       } else if (toolName === "mcp__t3-code__delegate_task" || toolName === "t3_thread_send" || toolName === "mcp__t3-code__t3_thread_send") {
-        if (joinedText.trim()) {
+        const isAsyncT3LaunchAck = (() => {
+          const t = joinedText.trim();
+          if (!t.startsWith("{")) return false;
+          try {
+            const parsed = JSON.parse(t);
+            const st = String(parsed?.status ?? "").toLowerCase();
+            const ws = String(parsed?.workState ?? "").toLowerCase();
+            const del = String(parsed?.delivery ?? "").toLowerCase();
+            if (st === "starting" || st === "running" || st === "queued") return true;
+            if (ws === "working" && !parsed?.summary) return true;
+            if (del === "started" || del === "steered" || del === "queued") return true;
+          } catch {}
+          return false;
+        })();
+        if (joinedText.trim() && !isAsyncT3LaunchAck) {
           const childReceipt = computeChildFramesHostReceipt(frames, {
             childSessionId: typeof event?.details?.childSessionId === "string"
               ? event.details.childSessionId
@@ -1841,7 +1855,25 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
           || executedTool === "mcp__t3-code__task_status"
           || executedTool === "task_status"
           || executedTool === "mcp__t3-code__t3_thread_read";
-        if (isT3ViaTools && joinedText.trim()) {
+        const isT3AckOrNonChildRead = (() => {
+          const t = joinedText.trim();
+          if (!t.startsWith("{")) return false;
+          try {
+            const parsed = JSON.parse(t);
+            const st = String(parsed?.status ?? "").toLowerCase();
+            const ws = String(parsed?.workState ?? "").toLowerCase();
+            const del = String(parsed?.delivery ?? "").toLowerCase();
+            if (st === "starting" || st === "running" || st === "queued") return true;
+            if (ws === "working" && !parsed?.summary) return true;
+            if (del === "started" || del === "steered" || del === "queued") return true;
+            if (executedTool === "mcp__t3-code__t3_thread_read" && parsed?.thread) {
+              const tid = String(parsed.thread?.threadId ?? "");
+              if (parsed.thread?.createdBy === "user" || !tid.includes("delegated-task")) return true;
+            }
+          } catch {}
+          return false;
+        })();
+        if (isT3ViaTools && joinedText.trim() && !isT3AckOrNonChildRead) {
           const agentName = String(event?.details?.name ?? event?.details?.agent ?? toolsState?.agentName ?? callMeta?.agentName ?? "t3-delegate").trim() || "t3-delegate";
           const childReceipt = computeChildFramesHostReceipt(frames, {
             childSessionId: typeof event?.details?.childSessionId === "string" ? event.details.childSessionId : undefined,

@@ -787,7 +787,9 @@ export default function jeitoCodeweavePiExtension(pi: ExtensionAPI) {
   const codemodeRoots = new Map<string, string>();
   let grepRuntimeProblem: string | undefined;
   const on = pi.on.bind(pi) as (event: string, handler: (event: any, ctx: any) => any) => void;
-  const isCodemodeCall = (id: string) => codemodeRoots.has(id);
+  const ACTIVE_CODEMODE_SUBCALL_DEPTH_SYM = Symbol.for("pi.jeito.activeCodemodeSubcallDepth.v1");
+  const isCodemodeCall = (id: string) =>
+    codemodeRoots.has(id) || Number((globalThis as Record<symbol, unknown>)[ACTIVE_CODEMODE_SUBCALL_DEPTH_SYM] ?? 0) > 0;
   const splitRefsEnabled = process.env.JEITO_SPLIT_REFS !== "0";
   const capturedNavTools = new Map<string, any>();
   const capturingPi = new Proxy(pi, {

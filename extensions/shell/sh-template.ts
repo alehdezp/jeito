@@ -365,8 +365,12 @@ export class ShResult {
 
   json<T = unknown>(): T {
     const trimmed = this.stdout.trim();
+    const stderrTrimmed = this.stderr.trim();
+    const stderrNote = stderrTrimmed
+      ? ` — stderr: ${JSON.stringify(stderrTrimmed.length > 200 ? `${stderrTrimmed.slice(0, 200)}...` : stderrTrimmed)}`
+      : "";
     if (!trimmed) {
-      throw new SyntaxError(`ShResult(${this.id}).json(): stdout is empty (exitCode=${this.exitCode})`);
+      throw new SyntaxError(`ShResult(${this.id}).json(): stdout is empty (exitCode=${this.exitCode})${stderrNote}`);
     }
     try {
       return JSON.parse(trimmed) as T;
@@ -380,7 +384,7 @@ export class ShResult {
       }
       const preview = trimmed.length > 120 ? `${trimmed.slice(0, 120)}...` : trimmed;
       throw new SyntaxError(
-        `ShResult(${this.id}).json(): invalid JSON (${firstErr instanceof Error ? firstErr.message : String(firstErr)}) — preview: ${JSON.stringify(preview)}`,
+        `ShResult(${this.id}).json(): invalid JSON (${firstErr instanceof Error ? firstErr.message : String(firstErr)}) — preview: ${JSON.stringify(preview)}${stderrNote}`,
       );
     }
   }

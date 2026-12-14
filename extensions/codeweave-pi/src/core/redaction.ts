@@ -97,12 +97,16 @@ function digest(secret: string): string {
 }
 
 const SECRET_WORKSPACE_EXACT_NAMES = new Set([
-  "auth.json", "mcp.json", "models.json", "credentials.json",
+  "auth.json", "credentials.json",
   "secrets.json", "secrets.yaml", "secrets.yml",
   ".npmrc", ".netrc", ".pypirc",
   "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 ]);
 const SECRET_WORKSPACE_DIRS = new Set([".ssh", ".aws", ".gnupg"]);
+const DOT_CONFIG_CREDENTIAL_PARENTS = new Set([
+  ".pi", ".claude", ".cursor", ".codex", ".config", ".mcp", ".gemini", ".agents", ".opencode",
+]);
+const DOT_CONFIG_SCOPED_SECRET_NAMES = new Set(["mcp.json", "models.json"]);
 
 function stripReadSelectorForSecretCheck(filePath: string): string {
   const trimmed = String(filePath ?? "").trim();
@@ -126,6 +130,10 @@ export function isSecretWorkspacePath(filePath: string): boolean {
   const base = (segments[segments.length - 1] ?? cleanedPath).toLowerCase();
   if (base === ".env" || base.startsWith(".env.")) return true;
   if (SECRET_WORKSPACE_EXACT_NAMES.has(base)) return true;
+  if (DOT_CONFIG_SCOPED_SECRET_NAMES.has(base)) {
+    if (segments.length <= 1) return true;
+    if (segments.slice(0, -1).some((seg) => DOT_CONFIG_CREDENTIAL_PARENTS.has(seg.toLowerCase()))) return true;
+  }
   if (/\.(?:pem|key|p12|pfx|jks)$/.test(base)) return true;
   return false;
 }

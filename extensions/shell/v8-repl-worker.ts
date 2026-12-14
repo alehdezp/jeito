@@ -1762,6 +1762,8 @@ interface EvalCallContext {
   gitRefShaCache?: Map<string, string>;
   clearedNames: Set<string>;
   nonZeroShellCalls?: Array<{ cmd: string; exitCode: number }>;
+  images?: Array<{ type: "image"; data: string; mimeType: string }>;
+  earlyExit?: { called: true; value: unknown };
   cloneToRealm?: <T>(value: T) => T;
 }
 
@@ -3539,6 +3541,7 @@ export interface V8ReplEvalResponse {
   worldState?: V8WorldState;
   nonZeroShellCalls?: Array<{ cmd: string; exitCode: number }>;
   canSuspendLosslessly?: boolean;
+  images?: Array<{ type: "image"; data: string; mimeType: string }>;
 }
 
 export class V8ReplEngine {
@@ -3565,6 +3568,7 @@ export class V8ReplEngine {
 
   // Provenance-tracked live heap ("Hash Authority for RAM")
   private readonly heapBindings = new Map<string, HeapBindingRecord>();
+  private readonly persistedStaticImports = new Map<string, string>();
   private pendingHydratedHeapNames: string[] = [];
   private hydrationNoticeEmitted = false;
   private excludedTools = new Set<string>();
@@ -3795,7 +3799,7 @@ export class V8ReplEngine {
     if (this.readOnly) {
       scrubReadOnlyWorkerRealm();
     }
-    this.hydrateHeapSnapshotFromDisk();
+    await this.hydrateHeapSnapshotFromDisk();
     this.initialized = true;
   }
 
@@ -4461,6 +4465,68 @@ export class V8ReplEngine {
       invokeHostTool("tools.describe", [{ name: String(name ?? "") }]);
     globals.describeNamespace = async (name: string) =>
       invokeHostTool("tools.describeNamespace", [{ name: String(name ?? "") }]);
+    globals.api = async (queryOrName?: unknown) => {
+      if (Array.isArray(queryOrName)) {
+        return Promise.all(queryOrName.map((item) => invokeHostTool("tools.describe", [{ name: String(item ?? "") }])));
+      }
+      if (queryOrName && typeof queryOrName === "object") {
+        const rec = queryOrName as Record<string, unknown>;
+        if (typeof rec.query === "string") {
+          return invokeHostTool("tools.search", [{ query: rec.query, ...(typeof rec.namespace === "string" ? { namespace: rec.namespace } : {}) }]);
+        }
+        if (typeof rec.namespace === "string") {
+          return invokeHostTool("tools.describeNamespace", [{ name: rec.namespace }]);
+        }
+      }
+      const target = String(queryOrName ?? "").trim();
+      if (!target) {
+        return invokeHostTool("tools.search", [{ query: "" }]);
+      }
+      if (target.startsWith("mcp__") && !target.slice(5).includes("__")) {
+        return invokeHostTool("tools.describeNamespace", [{ name: target.slice(5) }]);
+      }
+      const desc = await invokeHostTool("tools.describe", [{ name: target }]);
+      if (desc !== null && desc !== undefined) return desc;
+      return invokeHostTool("tools.describeNamespace", [{ name: target }]);
+    };
+    globals.image = (input: unknown) => {
+      const store = evalAls.getStore();
+      let block: { type: "image"; data: string; mimeType: string } | null = null;
+      if (typeof input === "string") {
+        const trimmed = input.trim();
+        const dataUrlMatch = /^data:(image\/[A-Za-z0-9.+-]+);base64,([\s\S]+)$/i.exec(trimmed);
+        if (dataUrlMatch) {
+          block = { type: "image", mimeType: dataUrlMatch[1]!.toLowerCase(), data: dataUrlMatch[2]!.replace(/\s+/g, "") };
+        } else if (REAL_FS.existsSync(isAbsolute(trimmed) ? trimmed : resolve(store?.cwd || this.defaultCwd, trimmed))) {
+          const abs = isAbsolute(trimmed) ? trimmed : resolve(store?.cwd || this.defaultCwd, trimmed);
+          if (!isResolvedSecretFsPath(abs, store?.cwd || this.defaultCwd)) {
+            const ext = extname(abs).toLowerCase();
+            const mimeType = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : ext === ".gif" ? "image/gif" : "image/png";
+            block = { type: "image", mimeType, data: REAL_FS.readFileSync(abs).toString("base64") };
+          }
+        }
+      } else if (input && typeof input === "object") {
+        const rec = input as Record<string, unknown>;
+        if (typeof rec.data === "string" && typeof rec.mimeType === "string") {
+          block = { type: "image", data: rec.data, mimeType: rec.mimeType };
+        }
+      }
+      if (block && store) {
+        store.images ??= [];
+        store.images.push(block);
+      }
+      return block;
+    };
+    globals.exit = (value?: unknown) => {
+      const store = evalAls.getStore();
+      if (store) {
+        store.earlyExit = { called: true, value };
+      }
+      const sentinel: any = new Error("__JEITO_REPL_EXIT__");
+      sentinel.__jeitoEarlyExit = true;
+      sentinel.__jeitoExitValue = value;
+      throw sentinel;
+    };
 
     globals.ego = new Proxy({}, {
       get(t, prop) {
@@ -5462,6 +5528,7 @@ export class V8ReplEngine {
     if (name === undefined) {
       const cleared = [...new Set([...this.heapBindings.keys(), ...current.keys()])];
       this.heapBindings.clear();
+      this.persistedStaticImports.clear();
       this.trackedPatches.clear();
       for (const k of cleared) {
         this.deleteGlobalSlotInPlace(k);
@@ -5576,12 +5643,15 @@ export class V8ReplEngine {
       REAL_FS.mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
       const dest = join(this.sessionDir, V8_HEAP_SNAPSHOT_FILENAME);
       const tmp = `${dest}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-      const payload = JSON.stringify({ version: 1, savedAt: Date.now(), entries });
+      const staticImports = [...this.persistedStaticImports.values()];
+      const payload = JSON.stringify({ version: 1, savedAt: Date.now(), entries, ...(staticImports.length > 0 ? { staticImports } : {}) });
       REAL_FS.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
       REAL_FS.renameSync(tmp, dest);
       let allRepresented = true;
       for (const name of this.heapBindings.keys()) {
-        if (!persistedNames.has(name)) {
+        const bRec = this.heapBindings.get(name);
+        const coveredByImportOrPromoted = Boolean(this.persistedStaticImports.has(name) || bRec?.promotedPath);
+        if (!persistedNames.has(name) && !coveredByImportOrPromoted) {
           allRepresented = false;
           break;
         }
@@ -5592,7 +5662,7 @@ export class V8ReplEngine {
     }
   }
 
-  private hydrateHeapSnapshotFromDisk(): void {
+  private async hydrateHeapSnapshotFromDisk(): Promise<void> {
     if (!this.sessionDir) return;
     const src = join(this.sessionDir, V8_HEAP_SNAPSHOT_FILENAME);
     try {
@@ -5601,6 +5671,7 @@ export class V8ReplEngine {
       if (!st.isFile() || st.size === 0 || st.size > V8_HEAP_SNAPSHOT_MAX_FILE_BYTES) return;
       const parsed = JSON.parse(REAL_FS.readFileSync(src, "utf8")) as {
         version?: number;
+        staticImports?: string[];
         entries?: Array<{
           name?: string;
           value?: unknown;
@@ -5610,9 +5681,55 @@ export class V8ReplEngine {
           definingCwd?: string;
         }>;
       };
-      if (!parsed || !Array.isArray(parsed.entries) || parsed.entries.length === 0) return;
+      if (!parsed) return;
       const hydratedNames: string[] = [];
-      for (const item of parsed.entries) {
+      if (Array.isArray(parsed.staticImports) && parsed.staticImports.length > 0) {
+        const uniqueImps = [...new Set(parsed.staticImports.filter((s): s is string => typeof s === "string" && s.trim().length > 0))];
+        for (const impStmt of uniqueImps) {
+          try {
+            const prepImp = prepareReplCode(impStmt, "__hydrate_imports__.ts");
+            for (const bn of prepImp.topLevelBoundNames) {
+              this.persistedStaticImports.set(bn, impStmt);
+              this.seedConfigurableGlobalSlot(bn);
+            }
+            await this.session.post("Runtime.evaluate", {
+              expression: prepImp.expression,
+              contextId: this.mainContextId,
+              replMode: true,
+              awaitPromise: true,
+              returnByValue: false,
+            });
+            await this.syncLexicalMirror();
+            for (const bn of prepImp.topLevelBoundNames) {
+              if (!hydratedNames.includes(bn)) hydratedNames.push(bn);
+            }
+          } catch {}
+        }
+      }
+      if (this.benchDir && REAL_FS.existsSync(this.benchDir)) {
+        try {
+          const SHADOWABLE_NS = new Set(["docs", "graph"]);
+          for (const f of REAL_FS.readdirSync(this.benchDir)) {
+            if (!f.endsWith(".ts")) continue;
+            const fnName = f.slice(0, -3);
+            if (!/^[A-Za-z_$][\w$]*$/.test(fnName)) continue;
+            if (this.internalKeys.has(fnName) && !SHADOWABLE_NS.has(fnName)) continue;
+            const fnSrc = REAL_FS.readFileSync(join(this.benchDir, f), "utf8");
+            const prepFn = prepareReplCode(fnSrc, `__hydrate_${f}`);
+            this.seedConfigurableGlobalSlot(fnName);
+            await this.session.post("Runtime.evaluate", {
+              expression: prepFn.expression,
+              contextId: this.mainContextId,
+              replMode: true,
+              awaitPromise: true,
+              returnByValue: false,
+            });
+            await this.syncLexicalMirror();
+            if (!hydratedNames.includes(fnName)) hydratedNames.push(fnName);
+          }
+        } catch {}
+      }
+      for (const item of parsed.entries ?? []) {
         const name = typeof item?.name === "string" ? item.name : "";
         if (!/^[A-Za-z_$][\w$]*$/.test(name)) continue;
         if (this.internalKeys.has(name) || isSensitiveKeyName(name) || SENSITIVE_HEAP_BINDING_NAME_RE.test(name)) continue;
@@ -6313,9 +6430,11 @@ export class V8ReplEngine {
   }
 
   private async snapshotMainBindings(): Promise<Map<string, unknown>> {
+    const SHADOWABLE_NS = new Set(["docs", "graph"]);
     const snap = new Map<string, unknown>();
     for (const k of Object.keys(this.mainGlobals)) {
-      if (!this.internalKeys.has(k) && !k.startsWith("__jeito_")) {
+      const isRedefinedShadow = SHADOWABLE_NS.has(k) && this.mainGlobals[k] !== this.baseGlobals[k];
+      if ((!this.internalKeys.has(k) || isRedefinedShadow) && !k.startsWith("__jeito_")) {
         snap.set(k, this.mainGlobals[k]);
       }
     }
@@ -6739,7 +6858,9 @@ export class V8ReplEngine {
         if (!rec) continue;
         upstreamBindingSet.add(ident);
         // Inherit upstream provenance readPaths/runIds/volatile
-        for (const p of rec.readPaths) alsCtx.readPaths.add(p);
+        if (rec.kind === "data") {
+          for (const p of rec.readPaths) alsCtx.readPaths.add(p);
+        }
         for (const r of rec.runIds) alsCtx.readRuns.add(r);
         if (rec.volatile) alsCtx.volatile = true;
         if (rec.staleReason) {
@@ -6805,7 +6926,7 @@ export class V8ReplEngine {
 
       const res = await runRuntimeEval(targetContextId);
 
-      if (res.exceptionDetails) {
+      if (res.exceptionDetails && !alsCtx.earlyExit) {
         const excRemote = res.exceptionDetails.exception;
         const rawErr = await this.extractRemoteObject(excRemote);
         let errName = "Error";
@@ -6890,7 +7011,7 @@ export class V8ReplEngine {
         };
       }
 
-      const rawValue = await this.extractRemoteObject(res.result);
+      const rawValue = alsCtx.earlyExit ? alsCtx.earlyExit.value : await this.extractRemoteObject(res.result);
       const safeValue = toIpcSafeValue(rawValue);
       if (!isolated && rawValue !== undefined) {
         this.lastEvalValue = rawValue;
@@ -6927,6 +7048,17 @@ export class V8ReplEngine {
         const runIdsArr = [...alsCtx.readRuns];
         const exportedFns = extractPortableExportedFunctions(req.code, new Set(afterBindings.keys()), this.internalKeys);
         const exportedMap = new Map(exportedFns.map((f) => [f.name, f]));
+        for (const line of req.code.split(/\r?\n/)) {
+          const trimmedImp = line.trim();
+          if (/^import\s+(?!["'`])[\s\S]+\s+from\s+["'`][^"'`]+["'`]\s*;?$/.test(trimmedImp)) {
+            try {
+              const impPrep = prepareReplCode(trimmedImp, "__imp_check__.ts");
+              for (const bn of impPrep.topLevelBoundNames) {
+                this.persistedStaticImports.set(bn, trimmedImp);
+              }
+            } catch {}
+          }
+        }
 
         for (const [name, val] of afterBindings.entries()) {
           const existed = beforeBindings?.has(name) ?? false;
@@ -6955,8 +7087,8 @@ export class V8ReplEngine {
               definingCode: req.code,
               definingCwd: callCwd,
               upstreamBindings: [...upstreamBindingSet].filter((u) => u !== name),
-              readPaths: readPathsArr,
-              readPathMtimes,
+              readPaths: classified.kind === "data" ? readPathsArr : [],
+              readPathMtimes: classified.kind === "data" ? readPathMtimes : {},
               runIds: runIdsArr,
               epoch: this.currentEpoch,
               volatile: alsCtx.volatile,
@@ -7008,6 +7140,7 @@ export class V8ReplEngine {
         ...(reuseHint ? { reuseHint } : {}),
         ...(worldState ? { worldState } : {}),
         ...(alsCtx.nonZeroShellCalls && alsCtx.nonZeroShellCalls.length > 0 ? { nonZeroShellCalls: alsCtx.nonZeroShellCalls } : {}),
+        ...(alsCtx.images && alsCtx.images.length > 0 ? { images: alsCtx.images } : {}),
       };
     } catch (err: any) {
       if (!this.hydrationNoticeEmitted) {

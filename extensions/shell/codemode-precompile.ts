@@ -29,7 +29,7 @@ export const NOTEBOOK_GLOBAL_DENYLIST: ReadonlySet<string> = new Set([
   "fs", "path", "url", "crypto", "process", "Buffer", "fetch", "console",
   "read", "grep", "find", "ls", "refs", "diff", "sh", "batch", "docs_search", "tools",
   "edit", "write", "lsp_validate", "jobs", "$last",
-  "git", "gh", "graph", "docs", "code", "verify", "s1", "spill", "lib",
+  "git", "gh", "code", "verify", "s1", "spill", "lib",
   "tx", "store", "load", "data", "pack", "all", "text", "image",
   // Additional jeito / Pi globals
   "models", "survey", "web", "probe", "ego", "sessions", "intent", "visual", "world", "refactor", "delta", "frames",
