@@ -454,9 +454,14 @@ export function hasMoneyScalingArithmetic(lines: readonly string[]): boolean {
     if (!cleaned) continue;
     // Strip passive JSX prop forwarding (`tripCurrency={props.tripCurrency}`) and pure signature/interface lines
     // so forwarding money props near unrelated UI pixel layout math (`Math.round(width / 2)`) never false-triggers.
-    const domainScanLine = cleaned
-      .replace(/\b[A-Za-z_$][\w$]*\s*=\s*\{\s*[A-Za-z_$][\w$?.]*\s*\}/g, "")
-      .replace(/^(?:export\s+)?(?:function|interface|type)\s+[A-Za-z_$][\w$]*\s*[<(][^{;]*[)>]?\s*(?::\s*[^{;=]+)?\{?$/, "");
+    const isPureDestructureOrTypeLine =
+      /^(?:export\s+)?(?:interface|type)\s+[A-Za-z_$][\w$]*/.test(cleaned)
+      || (/^(?:const|let|var)\s*\{[^}]+\}\s*=\s*[A-Za-z_$][\w$?.]*\s*;?$/.test(cleaned) && !MONEY_ARITH_OR_ROUNDING_RE.test(cleaned));
+    const domainScanLine = isPureDestructureOrTypeLine
+      ? ""
+      : cleaned
+          .replace(/\b[A-Za-z_$][\w$]*\s*=\s*\{\s*[A-Za-z_$][\w$?.]*\s*\}/g, "")
+          .replace(/((?:export\s+)?function\s+[A-Za-z_$][\w$]*\s*)\(\s*\{[^)]*\}\s*(?::\s*[^)]+)?\)/g, "$1()");
     const hasDomain = Boolean(domainScanLine.trim()) && hasMoneyDomainTerm(domainScanLine);
     const hasArith = MONEY_ARITH_OR_ROUNDING_RE.test(cleaned);
     if (hasDomain && hasArith) return true;

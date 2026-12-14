@@ -79,7 +79,7 @@ import {
 import { runTrace, runTraceDiff } from "./v8-trace-engine.ts";
 import { runVerifyProsecute } from "./v8-prosecute-and-journey.ts";
 import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, peekSession, readSessionTurns, xraySession } from "./codemode-sessions.ts";
-import { containsHarnessRedactedSentinel, isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveKeyName, isSensitiveSystemPath, redactSecretsText, redactSecretsValue, redactSourceSafeSecretsText } from "./secret-redactor.ts";
+import { containsHarnessRedactedSentinel, countHarnessRedactedSentinels, isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveKeyName, isSensitiveSystemPath, redactSecretsText, redactSecretsValue, redactSourceSafeSecretsText } from "./secret-redactor.ts";
 import { getLabDiff, getLabStatus, isLabCwdSpec, listLabs, promoteLabAsync, resetLab, resolveLabSessionId, syncLabAsync } from "./lab-workspace.ts";
 import { buildLabClientJsSnippet, buildOrganPreludeRegexes } from "./organ-contracts.ts";
 
@@ -2400,13 +2400,14 @@ export function registerShellBridgeOps(options: {
       const baseCwd = ctx?.cwd ? String(ctx.cwd) : process.cwd();
       const checked = assertSafeWorkspaceWritePath(rawPath, baseCwd, { restricted: isRestricted(ctx), ctx });
       if (args?.allowRedacted !== true && containsHarnessRedactedSentinel(content)) {
-        let preExistingRedacted = false;
+        const nextSentinelCount = countHarnessRedactedSentinels(content);
+        let preExistingCount = 0;
         try {
           if (existsSync(checked.absPath) && statSync(checked.absPath).isFile()) {
-            preExistingRedacted = containsHarnessRedactedSentinel(readFileSync(checked.absPath, "utf8"));
+            preExistingCount = countHarnessRedactedSentinels(readFileSync(checked.absPath, "utf8"));
           }
         } catch {}
-        if (!preExistingRedacted) {
+        if (nextSentinelCount > preExistingCount) {
           return {
             ok: false,
             error: `fs.write refused: content for '${rawPath}' contains a harness '[REDACTED]' sentinel that was not in the original file (preventing accidental source corruption). Pass { allowRedacted: true } if intentional.`,

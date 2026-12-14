@@ -321,12 +321,36 @@ function readUnclippedTextForReadResult(
   self: Record<string, unknown>,
   opts?: DecorateToolOptions,
 ): string | undefined {
-  const pathStr = typeof self.path === "string" ? self.path.trim() : "";
+  const reqPathStr = typeof (self as any)._requestedPath === "string" && (self as any)._requestedPath.trim()
+    ? String((self as any)._requestedPath).trim()
+    : "";
+  const pathStr = reqPathStr || (typeof self.path === "string" ? self.path.trim() : "");
   if (!pathStr) return undefined;
   const { barePath, hasPartialSelector, lineRange } = stripReadSelector(pathStr);
   if (!barePath) return undefined;
-  if (hasPartialSelector && !lineRange) return undefined;
-  const fullDisk = readSafeDiskFile(barePath, opts);
+  const textVal = typeof self.text === "string" ? self.text : "";
+  const acpTruncated =
+    textVal.includes("[ACP guardrail:")
+    || textVal.includes("The whole file is too large to show")
+    || textVal.includes("The whole file was not delivered");
+  if (hasPartialSelector && !lineRange) {
+    // Symbol or section selector (e.g. `a.ts::val`): if `rawText` was stripped over JSON IPC and `self.text`
+    // holds the complete numbered lines, reconstruct exact raw lines directly from `self.text`!
+    if (!acpTruncated && self.summarized !== true && textVal) {
+      const numbered: string[] = [];
+      for (const ln of textVal.split(/\r?\n/)) {
+        if (/^\[(?:Connected|Edges|Certified|Subfolder|Same-file|Governing|Behavioral-shift)\b/.test(ln)) break;
+        const m = /^\d+:(.*)$/.exec(ln);
+        if (m) numbered.push(m[1]!);
+      }
+      if (numbered.length > 0) return numbered.join("\n");
+    }
+    return undefined;
+  }
+  const effectiveOpts = typeof (self as any)._requestedCwd === "string" && (self as any)._requestedCwd
+    ? { ...opts, cwd: String((self as any)._requestedCwd), readDiskFile: undefined }
+    : opts;
+  const fullDisk = readSafeDiskFile(barePath, effectiveOpts);
   if (typeof fullDisk !== "string") return undefined;
   if (!lineRange) return fullDisk;
   const allLines = splitLogicalLines(fullDisk);
@@ -441,7 +465,9 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
   const hasText = Object.prototype.hasOwnProperty.call(rec, "text");
   if (!hasRaw && !hasText) return obj;
 
-  const getSource = (self: Record<string, unknown>): string => {
+  let resolvedSourceCache: string | undefined;
+  const resolveReadSourceOnce = (self: Record<string, unknown>): string => {
+    if (resolvedSourceCache !== undefined) return resolvedSourceCache;
     const textVal = typeof self.text === "string" ? self.text : "";
     const acpTruncated = textVal.includes("[ACP guardrail:") || textVal.includes("The whole file is too large to show") || textVal.includes("The whole file was not delivered");
     const needsDiskFallback =
@@ -452,12 +478,23 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
       || acpTruncated;
     if (needsDiskFallback) {
       const diskRaw = readUnclippedTextForReadResult(self, opts);
-      if (typeof diskRaw === "string" && diskRaw.length > 0) return diskRaw;
+      if (typeof diskRaw === "string") {
+        resolvedSourceCache = diskRaw;
+        return diskRaw;
+      }
     }
-    if (typeof self.rawText === "string" && self.rawText.length > 0) return self.rawText;
-    if (typeof self.text === "string") return self.text;
+    if (typeof self.rawText === "string") {
+      resolvedSourceCache = self.rawText;
+      return self.rawText;
+    }
+    if (typeof self.text === "string") {
+      resolvedSourceCache = self.text;
+      return self.text;
+    }
+    resolvedSourceCache = "";
     return "";
   };
+  const getSource = (self: Record<string, unknown>): string => resolveReadSourceOnce(self);
   const existingRawVal = typeof rec.rawText === "string" ? rec.rawText : undefined;
   const needsLazyRawGetter =
     existingRawVal === undefined
@@ -466,19 +503,19 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
     || rec.complete === false
     || (typeof rec.text === "string" && (rec.text.includes("[ACP guardrail:") || rec.text.includes("The whole file is too large to show") || rec.text.includes("The whole file was not delivered")));
   if (needsLazyRawGetter) {
-    let lazyRawCache: string | undefined;
     try {
       Object.defineProperty(rec, "rawText", {
         enumerable: false,
         configurable: true,
         get(this: Record<string, unknown>) {
-          if (lazyRawCache !== undefined) return lazyRawCache;
+          if (resolvedSourceCache !== undefined) return resolvedSourceCache;
           const diskRaw = readUnclippedTextForReadResult(this, opts);
           if (typeof diskRaw === "string") {
-            lazyRawCache = diskRaw;
+            resolvedSourceCache = diskRaw;
             return diskRaw;
           }
-          return existingRawVal ?? "";
+          resolvedSourceCache = existingRawVal ?? "";
+          return resolvedSourceCache;
         },
       });
     } catch {}

@@ -178,39 +178,70 @@ export function detectPostAwaitUnguardedSinks(
           }
           const isAsync = Boolean(node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
           if (isAsync && node.body && ts.isBlock(node.body)) {
-            const startLn = lineOf(node.body.getStart(sf));
-            const endLn = lineOf(node.body.getEnd());
             let firstAwaitLn = -1;
             let guardSeenAfterAwait = false;
-            for (let ln = startLn; ln <= endLn; ln++) {
-              const l = lines[ln - 1] ?? "";
-              if (/\bawait\b/.test(l)) {
-                if (firstAwaitLn < 0) {
-                  firstAwaitLn = ln;
+            let reportedForFn = false;
+            const isNestedFunction = (n: TypeScriptModule.Node): boolean =>
+              n !== node
+              && (
+                ts.isFunctionDeclaration(n)
+                || ts.isMethodDeclaration(n)
+                || ts.isArrowFunction(n)
+                || ts.isFunctionExpression(n)
+              );
+            const recordSinkAtLine = (ln: number) => {
+              if (reportedForFn || firstAwaitLn < 0 || guardSeenAfterAwait || !inAdded(ln)) return;
+              findings.push({
+                path: relPath,
+                symbol: fnName || "<async>",
+                awaitLine: firstAwaitLn,
+                sinkLine: ln,
+                sinkPreview: (rawLines[ln - 1] ?? lines[ln - 1] ?? "").trim().slice(0, 110),
+                language: "ts",
+              });
+              reportedForFn = true;
+            };
+            const scanOwnAsyncAst = (n: TypeScriptModule.Node): void => {
+              if (reportedForFn || isNestedFunction(n)) return;
+              if (ts.isTryStatement(n)) {
+                scanOwnAsyncAst(n.tryBlock);
+                if (n.catchClause) scanOwnAsyncAst(n.catchClause);
+                if (n.finallyBlock) {
                   guardSeenAfterAwait = false;
+                  scanOwnAsyncAst(n.finallyBlock);
                 }
-                // Check if same line assigns and doesn't sink yet
-                continue;
+                return;
               }
-              if (firstAwaitLn > 0) {
-                if (/\b(?:if|return|throw)\b/.test(l) && EPOCH_OR_CANCEL_GUARD_RE.test(l)) {
+              if (ts.isIfStatement(n) && firstAwaitLn > 0) {
+                const condText = n.expression.getText(sf);
+                const thenText = n.thenStatement.getText(sf);
+                if (
+                  EPOCH_OR_CANCEL_GUARD_RE.test(condText)
+                  && /\b(?:return|throw|break|continue)\b/.test(thenText)
+                ) {
                   guardSeenAfterAwait = true;
-                } else if (EPOCH_OR_CANCEL_GUARD_RE.test(l) && /\b(?:!==|===|!)\b/.test(l)) {
-                  guardSeenAfterAwait = true;
-                }
-                if (!guardSeenAfterAwait && TS_POST_AWAIT_SINK_RE.test(l) && inAdded(ln)) {
-                  findings.push({
-                    path: relPath,
-                    symbol: fnName || "<async>",
-                    awaitLine: firstAwaitLn,
-                    sinkLine: ln,
-                    sinkPreview: (rawLines[ln - 1] ?? l).trim().slice(0, 110),
-                    language: "ts",
-                  });
-                  break;
+                  return;
                 }
               }
-            }
+              if (ts.isAwaitExpression(n)) {
+                // Evaluate awaited expression first so a second `await fetch('/b')` is caught as a post-await sink!
+                scanOwnAsyncAst(n.expression);
+                if (reportedForFn) return;
+                const awaitLn = lineOf(n.getStart(sf));
+                if (firstAwaitLn < 0) firstAwaitLn = awaitLn;
+                guardSeenAfterAwait = false;
+                return;
+              }
+              if (ts.isCallExpression(n) && firstAwaitLn > 0 && !guardSeenAfterAwait) {
+                const calleeProbe = `${n.expression.getText(sf)}(`;
+                if (TS_POST_AWAIT_SINK_RE.test(calleeProbe)) {
+                  recordSinkAtLine(lineOf(n.getStart(sf)));
+                  if (reportedForFn) return;
+                }
+              }
+              ts.forEachChild(n, scanOwnAsyncAst);
+            };
+            scanOwnAsyncAst(node.body);
           }
         }
         ts.forEachChild(node, (child) => visit(child, fnName));
@@ -254,7 +285,9 @@ export function detectPostAwaitUnguardedSinks(
         firstAwaitLn = ln;
         guardAfterAwait = false;
       } else if (firstAwaitLn > 0) {
-        if (EPOCH_OR_CANCEL_GUARD_RE.test(l)) guardAfterAwait = true;
+        if (/\b(?:if|return|raise|break|continue|assert)\b/.test(l) && EPOCH_OR_CANCEL_GUARD_RE.test(l)) {
+          guardAfterAwait = true;
+        }
         if (!guardAfterAwait && sinkRe.test(l) && inAdded(ln)) {
           findings.push({
             path: relPath,
@@ -337,93 +370,162 @@ export function analyzeMonolithOwnershipIslands(params: {
   if (!targetBody) return undefined;
 
   const stateSlots: OwnershipStateSlot[] = [];
-  const stateByIdent = new Map<string, string>(); // ident or setter -> canonical state name
+  const stateByIdent = new Map<string, string>();
   const units: OwnershipConsumerUnit[] = [];
 
-  const collectStateTouches = (codeSlice: string): { reads: string[]; writes: string[] } => {
-    const reads: string[] = [];
-    const writes: string[] = [];
-    for (const id of extractIdentifiers(codeSlice)) {
-      const owner = stateByIdent.get(id);
-      if (!owner) continue;
-      const slot = stateSlots.find((s) => s.name === owner);
-      if (slot?.setter === id) {
-        if (!writes.includes(owner)) writes.push(owner);
-      } else if (!reads.includes(owner)) {
-        reads.push(owner);
+  const collectBoundParamNames = (n: TypeScriptModule.BindingName, out: Set<string>): void => {
+    if (ts.isIdentifier(n)) {
+      out.add(n.text);
+    } else if (ts.isObjectBindingPattern(n)) {
+      for (const el of n.elements) collectBoundParamNames(el.name, out);
+    } else if (ts.isArrayBindingPattern(n)) {
+      for (const el of n.elements) {
+        if (ts.isBindingElement(el)) collectBoundParamNames(el.name, out);
       }
     }
+  };
+
+  const collectStateTouchesAst = (rootNode: TypeScriptModule.Node): { reads: string[]; writes: string[] } => {
+    const reads: string[] = [];
+    const writes: string[] = [];
+    const walk = (n: TypeScriptModule.Node, shadowed: ReadonlySet<string>): void => {
+      let nextShadowed = shadowed;
+      if (
+        ts.isFunctionDeclaration(n)
+        || ts.isFunctionExpression(n)
+        || ts.isArrowFunction(n)
+        || ts.isMethodDeclaration(n)
+      ) {
+        const local = new Set(shadowed);
+        for (const p of n.parameters) collectBoundParamNames(p.name, local);
+        if (n.body && ts.isBlock(n.body)) {
+          for (const st of n.body.statements) {
+            if (ts.isVariableStatement(st)) {
+              for (const d of st.declarationList.declarations) collectBoundParamNames(d.name, local);
+            }
+          }
+        }
+        nextShadowed = local;
+      }
+      if (ts.isIdentifier(n)) {
+        const id = n.text;
+        if (!nextShadowed.has(id)) {
+          const par = n.parent;
+          const isNonRefPosition =
+            par
+            && (
+              (ts.isPropertyAccessExpression(par) && par.name === n)
+              || (ts.isPropertyAssignment(par) && par.name === n)
+              || (ts.isBindingElement(par) && (par.name === n || par.propertyName === n))
+              || (ts.isParameter(par) && par.name === n)
+              || (ts.isVariableDeclaration(par) && par.name === n)
+              || ((ts.isFunctionDeclaration(par) || ts.isMethodDeclaration(par)) && par.name === n)
+              || (ts.isJsxAttribute(par) && par.name === n)
+            );
+          if (!isNonRefPosition) {
+            const owner = stateByIdent.get(id);
+            if (owner) {
+              const slot = stateSlots.find((s) => s.name === owner);
+              if (slot?.setter === id) {
+                if (!writes.includes(owner)) writes.push(owner);
+              } else if (!reads.includes(owner)) {
+                reads.push(owner);
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => walk(c, nextShadowed));
+    };
+    walk(rootNode, new Set());
     return { reads, writes };
   };
 
+  // Pass 1: Collect all state slots first so handlers declared earlier (`function onChange` above `useState`) still resolve!
+  for (const stmt of targetBody.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!decl.initializer) continue;
+      const ln = lineOf(decl.getStart(sf));
+      const initText = decl.initializer.getText(sf);
+
+      if (ts.isArrayBindingPattern(decl.name) && /\buse(?:State|Reducer|QueryState)\s*[<(]/.test(initText)) {
+        const e0 = decl.name.elements[0];
+        const e1 = decl.name.elements[1];
+        const sName = e0 && ts.isBindingElement(e0) && ts.isIdentifier(e0.name) ? e0.name.text : undefined;
+        const setName = e1 && ts.isBindingElement(e1) && ts.isIdentifier(e1.name) ? e1.name.text : undefined;
+        if (sName) {
+          stateSlots.push({ name: sName, ...(setName ? { setter: setName } : {}), kind: "state", line: ln });
+          stateByIdent.set(sName, sName);
+          if (setName) stateByIdent.set(setName, sName);
+        }
+        continue;
+      }
+
+      if (ts.isObjectBindingPattern(decl.name) && /\buse(?:Query|Mutation|InfiniteQuery|SuspenseQuery|Context|[A-Z][A-Za-z0-9_]*Store)\s*[<(]/.test(initText)) {
+        const kind: OwnershipStateSlot["kind"] = /\buseContext\b/.test(initText)
+          ? "context"
+          : /Store\b/.test(initText)
+            ? "store"
+            : "query";
+        const bound = new Set<string>();
+        collectBoundParamNames(decl.name, bound);
+        for (const bName of bound) {
+          stateSlots.push({ name: bName, kind, line: ln });
+          stateByIdent.set(bName, bName);
+        }
+        continue;
+      }
+
+      if (ts.isIdentifier(decl.name)) {
+        const name = decl.name.text;
+        if (/\buseRef\s*[<(]/.test(initText)) {
+          stateSlots.push({ name, kind: "ref", line: ln });
+          stateByIdent.set(name, name);
+        } else if (/\buse(?:Query|Mutation|InfiniteQuery|SuspenseQuery)\s*[<(]/.test(initText)) {
+          stateSlots.push({ name, kind: "query", line: ln });
+          stateByIdent.set(name, name);
+        } else if (/\buseContext\s*[<(]/.test(initText)) {
+          stateSlots.push({ name, kind: "context", line: ln });
+          stateByIdent.set(name, name);
+        } else if (/\buse[A-Z][A-Za-z0-9_]*Store\s*[<(]/.test(initText)) {
+          stateSlots.push({ name, kind: "store", line: ln });
+          stateByIdent.set(name, name);
+        }
+      }
+    }
+  }
+
+  // Pass 2: Collect consumer units using lexical-scope-aware AST identifier resolution
   for (const stmt of targetBody.statements) {
     if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
-        if (!decl.initializer) continue;
+        if (!decl.initializer || !ts.isIdentifier(decl.name)) continue;
+        const name = decl.name.text;
+        if (stateByIdent.has(name)) continue;
         const ln = lineOf(decl.getStart(sf));
         const initText = decl.initializer.getText(sf);
-
-        // 1. const [val, setVal] = useState(...) / useReducer(...)
-        if (ts.isArrayBindingPattern(decl.name) && /\buse(?:State|Reducer|QueryState)\s*[<(]/.test(initText)) {
-          const e0 = decl.name.elements[0];
-          const e1 = decl.name.elements[1];
-          const sName = e0 && ts.isBindingElement(e0) && ts.isIdentifier(e0.name) ? e0.name.text : undefined;
-          const setName = e1 && ts.isBindingElement(e1) && ts.isIdentifier(e1.name) ? e1.name.text : undefined;
-          if (sName) {
-            stateSlots.push({ name: sName, ...(setName ? { setter: setName } : {}), kind: "state", line: ln });
-            stateByIdent.set(sName, sName);
-            if (setName) stateByIdent.set(setName, sName);
-          }
-          continue;
-        }
-
-        // 2. const ref = useRef(...) / const q = useQuery(...) / useContext(...) / use*Store(...)
-        if (ts.isIdentifier(decl.name)) {
-          const name = decl.name.text;
-          if (/\buseRef\s*[<(]/.test(initText)) {
-            stateSlots.push({ name, kind: "ref", line: ln });
-            stateByIdent.set(name, name);
-            continue;
-          }
-          if (/\buse(?:Query|Mutation|InfiniteQuery|SuspenseQuery)\s*[<(]/.test(initText)) {
-            stateSlots.push({ name, kind: "query", line: ln });
-            stateByIdent.set(name, name);
-            continue;
-          }
-          if (/\buseContext\s*[<(]/.test(initText)) {
-            stateSlots.push({ name, kind: "context", line: ln });
-            stateByIdent.set(name, name);
-            continue;
-          }
-          if (/\buse[A-Z][A-Za-z0-9_]*Store\s*[<(]/.test(initText)) {
-            stateSlots.push({ name, kind: "store", line: ln });
-            stateByIdent.set(name, name);
-            continue;
-          }
-
-          // 3. Consumer units: const fn = useCallback(...) / useMemo(...) / (...) => { ... }
-          const isCallback = /\buseCallback\s*[<(]/.test(initText);
-          const isMemo = /\buseMemo\s*[<(]/.test(initText);
-          const isFnInit = ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer);
-          if (isCallback || isMemo || isFnInit) {
-            const sLn = ln;
-            const eLn = lineOf(decl.getEnd());
-            const { reads, writes } = collectStateTouches(initText);
-            units.push({
-              name,
-              kind: isCallback ? "callback" : isMemo ? "memo" : "function",
-              startLine: sLn,
-              endLine: eLn,
-              reads,
-              writes,
-              hasLifetimeHandle: LIFETIME_HANDLE_RE.test(initText),
-            });
-          }
+        const isCallback = /\buseCallback\s*[<(]/.test(initText);
+        const isMemo = /\buseMemo\s*[<(]/.test(initText);
+        const isFnInit = ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer);
+        if (isCallback || isMemo || isFnInit) {
+          const sLn = ln;
+          const eLn = lineOf(decl.getEnd());
+          const { reads, writes } = collectStateTouchesAst(decl.initializer);
+          units.push({
+            name,
+            kind: isCallback ? "callback" : isMemo ? "memo" : "function",
+            startLine: sLn,
+            endLine: eLn,
+            reads,
+            writes,
+            hasLifetimeHandle: LIFETIME_HANDLE_RE.test(initText),
+          });
         }
       }
     } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
       const fnText = stmt.getText(sf);
-      const { reads, writes } = collectStateTouches(fnText);
+      const { reads, writes } = collectStateTouchesAst(stmt);
       units.push({
         name: stmt.name.text,
         kind: "function",
@@ -438,7 +540,7 @@ export function analyzeMonolithOwnershipIslands(params: {
       if (/^\s*(?:React\.)?use(?:Effect|LayoutEffect)\s*\(/.test(exprText)) {
         const sLn = lineOf(stmt.getStart(sf));
         const eLn = lineOf(stmt.getEnd());
-        const { reads, writes } = collectStateTouches(exprText);
+        const { reads, writes } = collectStateTouchesAst(stmt.expression);
         units.push({
           name: `effect@L${sLn}`,
           kind: "effect",
@@ -608,11 +710,13 @@ export function auditContestedBoundariesOnDiff(params: {
     }
 
     if (!JS_TS_EXTS.has(ext)) continue;
+    const commentFreeCode = stripCommentsPreserveLines(norm, ext);
+    const commentFreeLines = splitLogicalLines(commentFreeCode).lines;
 
     // 2. Cross-feature wide `export * from` barrel cone warnings
-    for (let idx = 0; idx < rawLines.length; idx++) {
+    for (let idx = 0; idx < commentFreeLines.length; idx++) {
       const ln = idx + 1;
-      const l = rawLines[idx]!;
+      const l = commentFreeLines[idx]!;
       const bm = /^\s*export\s+\*\s+from\s+['"]([^'"]+)['"]/.exec(l);
       if (bm?.[1] && bm[1].includes("../")) {
         const inAdded = !file.addedRanges || file.addedRanges.length === 0 || file.addedRanges.some((r) => ln >= r.start && ln <= r.end);
@@ -627,11 +731,11 @@ export function auditContestedBoundariesOnDiff(params: {
     }
 
     // 3. Competing local state-machine authority (`>=6` useStates + AbortController/generation alongside sync/store imports)
-    const useStateMatches = [...norm.matchAll(/\buseState\s*[<(]/g)].length;
-    const hasManualAbortOrGen = /\bnew\s+AbortController\s*\(/.test(norm) || /\b(?:generationRef|requestGen|seqRef|epochRef)\.current\s*\+\+/.test(norm);
+    const useStateMatches = [...commentFreeCode.matchAll(/\buseState\s*[<(]/g)].length;
+    const hasManualAbortOrGen = /\bnew\s+AbortController\s*\(/.test(commentFreeCode) || /\b(?:generationRef|requestGen|seqRef|epochRef)\.current\s*\+\+/.test(commentFreeCode);
     if (useStateMatches >= 6 && hasManualAbortOrGen) {
       const storeImports: string[] = [];
-      for (const im of norm.matchAll(/^\s*import\s+[^\n]*from\s+['"]([^'"]*(?:sync\/|stores?\/|react-query)[^'"]*)['"]/gm)) {
+      for (const im of commentFreeCode.matchAll(/^\s*import\s+[^\n]*from\s+['"]([^'"]*(?:sync\/|stores?\/|react-query)[^'"]*)['"]/gm)) {
         if (im[1]) storeImports.push(im[1]);
       }
       if (storeImports.length > 0) {
@@ -658,13 +762,20 @@ export function auditContestedBoundariesOnDiff(params: {
         if (!touched) return;
       }
       const paramBindings: string[] = [];
+      const externalPropByLocal = new Map<string, string>();
       for (const p of paramsList) {
         if (ts.isObjectBindingPattern(p.name)) {
           for (const el of p.name.elements) {
-            if (ts.isIdentifier(el.name)) paramBindings.push(el.name.text);
+            if (ts.isIdentifier(el.name)) {
+              const localName = el.name.text;
+              const extName = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : localName;
+              paramBindings.push(localName);
+              externalPropByLocal.set(localName, extName);
+            }
           }
         } else if (ts.isIdentifier(p.name)) {
           paramBindings.push(p.name.text);
+          externalPropByLocal.set(p.name.text, p.name.text);
         }
       }
       if (paramBindings.length < 6 && hookReturnBagCount < 3) return;
@@ -726,20 +837,19 @@ export function auditContestedBoundariesOnDiff(params: {
           const callsComponent = candLines.some((cl) => cl.includes(`<${fnName}`) || cl.includes(`${fnName}(`));
           if (!callsComponent) continue;
           for (const fwd of forwardedOnly.slice(0, 12)) {
+            const extProp = externalPropByLocal.get(fwd) ?? fwd;
             for (let ci = 0; ci < candLines.length; ci++) {
               const cl = candLines[ci]!;
               if (cl.includes(`<${fnName}`) || cl.includes(`${fnName}(`)) continue;
-              // Parent accesses a property/method on `fwd` (`fwd.renderPoiDetailPanel`, `fwd.selectedId`) outside the forwarding site!
-              const memberMatch = new RegExp(`\\b${fwd}\\.([A-Za-z_$][A-Za-z0-9_$]*)`).exec(cl);
+              const memberMatch = new RegExp(`\\b${extProp}\\.([A-Za-z_$][A-Za-z0-9_$]*)`).exec(cl);
               if (memberMatch?.[1]) {
-                upstreamCounterevidence.push(`${cand.path}:${ci + 1} also reads \`${fwd}.${memberMatch[1]}\``);
+                upstreamCounterevidence.push(`${cand.path}:${ci + 1} also reads \`${extProp}.${memberMatch[1]}\``);
                 break;
               }
             }
             if (upstreamCounterevidence.length >= 3) break;
           }
         }
-        // Also check parent directory index/hook callers on disk if not in changed files
         if (upstreamCounterevidence.length === 0) {
           const parentCandidatePaths = [
             resolve(params.root, dirname(file.path), "index.tsx"),
@@ -752,12 +862,13 @@ export function auditContestedBoundariesOnDiff(params: {
               if (!txt.includes(fnName)) continue;
               const pLines = splitLogicalLines(normalizeToLF(txt)).lines;
               for (const fwd of forwardedOnly.slice(0, 8)) {
+                const extProp = externalPropByLocal.get(fwd) ?? fwd;
                 for (let ci = 0; ci < pLines.length; ci++) {
                   const cl = pLines[ci]!;
                   if (cl.includes(`<${fnName}`) || cl.includes(`${fnName}(`)) continue;
-                  const memberMatch = new RegExp(`\\b${fwd}\\.([A-Za-z_$][A-Za-z0-9_$]*)`).exec(cl);
+                  const memberMatch = new RegExp(`\\b${extProp}\\.([A-Za-z_$][A-Za-z0-9_$]*)`).exec(cl);
                   if (memberMatch?.[1]) {
-                    upstreamCounterevidence.push(`${dirname(file.path)}/${absP.endsWith(".tsx") ? "index.tsx" : "index.ts"}:${ci + 1} also reads \`${fwd}.${memberMatch[1]}\``);
+                    upstreamCounterevidence.push(`${dirname(file.path)}/${absP.endsWith(".tsx") ? "index.tsx" : "index.ts"}:${ci + 1} also reads \`${extProp}.${memberMatch[1]}\``);
                     break;
                   }
                 }

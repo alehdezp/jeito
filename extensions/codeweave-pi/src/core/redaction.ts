@@ -123,7 +123,7 @@ export function isSecretWorkspacePath(filePath: string): boolean {
   if (typeof filePath !== "string" || !filePath) return false;
   const cleanedPath = stripReadSelectorForSecretCheck(filePath);
   if (!cleanedPath) return false;
-  const segments = cleanedPath.split(/[\\/]+/).filter(Boolean);
+  const segments = cleanedPath.split(/[\\/]+/).filter((seg) => Boolean(seg) && seg !== ".");
   for (let idx = 0; idx < segments.length - 1; idx++) {
     if (SECRET_WORKSPACE_DIRS.has(segments[idx]!.toLowerCase())) return true;
   }

@@ -744,6 +744,7 @@ export async function buildClueSpineTrace(request: {
   // If exact phrase missed (feature phrase like "inside a trip choices URL sync"), score multi-token co-occurrence!
   let rareAnchorMatched = prodExactHits.length > 0;
   const tokenIdfMap = new Map<string, number>();
+  const matcherByTok = new Map<string, RegExp>();
   if (prodExactHits.length === 0 && tokens.length >= 2) {
     // One canonical probe per query concept (no stem double-counting!), matching inflections
     // and optional hyphenation on `re*` compounds (`rerun` <-> `re-run`, `reopen` <-> `re-open`).
@@ -760,7 +761,7 @@ export async function buildClueSpineTrace(request: {
         return { tok, rgPat, fixed: parts.length === 1 && !reHyphen, matcher };
       });
     const probeTokens = probeSpecs.map((s) => s.tok);
-    const matcherByTok = new Map(probeSpecs.map((s) => [s.tok, s.matcher]));
+    for (const s of probeSpecs) matcherByTok.set(s.tok, s.matcher);
     const tokenHitsList = await Promise.all(
       probeSpecs.map(({ tok, rgPat, fixed }) =>
         runRgCodeSearch({
@@ -1133,10 +1134,17 @@ export async function buildClueSpineTrace(request: {
     const ln = idx === 0 ? primaryHitLine : (bestHit?.line ?? 1);
     const sLn = idx === 0 ? symStart : Math.max(1, ln - 25);
     const eLn = idx === 0 ? symEnd : ln + 45;
-    const matchedTokens = tokens.filter((t) =>
-      cand.relPath.toLowerCase().includes(t) || cand.hitLines.some((h) => h.text.toLowerCase().includes(t)),
-    );
+    const matchedTokens = tokens.filter((t) => {
+      const rx = matcherByTok.get(t);
+      if (rx) {
+        return rx.test(cand.relPath) || cand.hitLines.some((h) => rx.test(h.text));
+      }
+      const low = t.toLowerCase();
+      return cand.relPath.toLowerCase().includes(low) || cand.hitLines.some((h) => h.text.toLowerCase().includes(low));
+    });
     const sym = idx === 0 ? symName : cand.symbolHint;
+    const readStart = eLn - sLn > 160 ? Math.max(sLn, Math.min(ln - 60, eLn - 160)) : sLn;
+    const readEnd = Math.min(eLn, readStart + 160);
     return {
       owner: sym ? `${cand.relPath}::${sym}` : `${cand.relPath}:${ln}`,
       path: cand.relPath,
@@ -1148,7 +1156,7 @@ export async function buildClueSpineTrace(request: {
       score: Number(cand.score.toFixed(2)),
       next: {
         tool: "read" as const,
-        args: { path: `${cand.relPath}:${sLn}..${Math.min(eLn, sLn + 160)}` },
+        args: { path: `${cand.relPath}:${readStart}..${readEnd}` },
       },
     };
   });

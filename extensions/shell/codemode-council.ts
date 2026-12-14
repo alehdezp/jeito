@@ -38,39 +38,71 @@ function compactLongPaste(text: string, maxChars = 480): string {
  */
 export function parseT3AssistantCitations(raw: string): string {
   if (!raw || !raw.includes("<assistant_citations>")) return raw;
-  const openIdx = raw.indexOf("<assistant_citations>");
+  const openTag = "<assistant_citations>";
   const closeTag = "</assistant_citations>";
-  const closeIdx = raw.indexOf(closeTag, openIdx);
-  const before = raw
-    .slice(0, openIdx)
-    .replace(/\[assistant-quote-\d+\]/g, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  const after = closeIdx >= 0
-    ? raw.slice(closeIdx + closeTag.length).replace(/\[assistant-quote-\d+\]/g, "").trim()
-    : "";
-  const inner = closeIdx >= 0
-    ? raw.slice(openIdx + "<assistant_citations>".length, closeIdx)
-    : raw.slice(openIdx + "<assistant_citations>".length);
-  const bracketStart = inner.indexOf("[");
-  const bracketEnd = inner.lastIndexOf("]");
+  const proseParts: string[] = [];
   const extracted: string[] = [];
-  if (bracketStart >= 0 && bracketEnd > bracketStart) {
-    try {
-      const arr = JSON.parse(inner.slice(bracketStart, bracketEnd + 1));
-      if (Array.isArray(arr)) {
-        for (const item of arr) {
-          const cit = item?.citation ?? item;
-          const quoted = String(cit?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 90);
-          const comment = String(cit?.comment ?? "").replace(/\s+/g, " ").trim();
-          if (comment) {
-            extracted.push(quoted ? `[On "${quoted}"]: ${comment}` : comment);
+  let cursor = 0;
+  const findMatchingJsonArrayEnd = (str: string, startBracket: number): number => {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = startBracket; i < str.length; i++) {
+      const ch = str[i]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === "\"") inString = false;
+        continue;
+      }
+      if (ch === "\"") {
+        inString = true;
+      } else if (ch === "[") {
+        depth++;
+      } else if (ch === "]") {
+        depth--;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  };
+  while (cursor < raw.length) {
+    const openIdx = raw.indexOf(openTag, cursor);
+    if (openIdx < 0) {
+      const tail = raw.slice(cursor).replace(/\[assistant-quote-\d+\]/g, "").replace(/\n{3,}/g, "\n\n").trim();
+      if (tail) proseParts.push(tail);
+      break;
+    }
+    const before = raw.slice(cursor, openIdx).replace(/\[assistant-quote-\d+\]/g, "").replace(/\n{3,}/g, "\n\n").trim();
+    if (before) proseParts.push(before);
+    const innerStart = openIdx + openTag.length;
+    const bracketStart = raw.indexOf("[", innerStart);
+    const arrayEnd = bracketStart >= 0 ? findMatchingJsonArrayEnd(raw, bracketStart) : -1;
+    const searchCloseFrom = arrayEnd >= 0 ? arrayEnd + 1 : innerStart;
+    const closeIdx = raw.indexOf(closeTag, searchCloseFrom);
+    if (closeIdx < 0) {
+      const rest = raw.slice(openIdx).replace(/\[assistant-quote-\d+\]/g, "").trim();
+      if (rest) proseParts.push(rest);
+      break;
+    }
+    if (bracketStart >= 0 && arrayEnd > bracketStart && bracketStart < closeIdx) {
+      try {
+        const arr = JSON.parse(raw.slice(bracketStart, arrayEnd + 1));
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            const cit = item?.citation ?? item;
+            const quoted = String(cit?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 90);
+            const comment = String(cit?.comment ?? "").replace(/\s+/g, " ").trim();
+            if (comment) {
+              extracted.push(quoted ? `[On "${quoted}"]: ${comment}` : comment);
+            }
           }
         }
-      }
-    } catch {}
+      } catch {}
+    }
+    cursor = closeIdx + closeTag.length;
   }
-  const parts = [before, ...extracted, after].filter(Boolean);
+  const parts = [...proseParts, ...extracted].filter(Boolean);
   return parts.length > 0 ? parts.join(" | ") : raw;
 }
 export interface IntentSpineSnapshot {
@@ -223,21 +255,38 @@ export function formatLivingIntentCapsule(spine: { count: number; totalHumanProm
     const tailKept = full.slice(-(maxChars - 28)).trimStart();
     return `… [older context condensed]\n${tailKept}`;
   }
-  const fixedOverhead = headerLines.join("\n").length + (pinLines.length > 0 ? pinLines.join("\n").length + 2 : 0) + 48;
-  const budget = Math.max(320, maxChars - fixedOverhead);
-  const firstRow = promptRows[0]!.length > Math.floor(budget * 0.35)
-    ? `${promptRows[0]!.slice(0, Math.floor(budget * 0.35)).trimEnd()}…`
+  const headerText = headerLines.join("\n");
+  const rawPinText = pinLines.join("\n");
+  const maxPinBudget = Math.max(0, Math.floor(maxChars * 0.42));
+  const boundedPinText = rawPinText.length > maxPinBudget
+    ? `${rawPinText.slice(0, Math.max(0, maxPinBudget - 4)).trimEnd()}…`
+    : rawPinText;
+  const ellipsisLine = "… [earlier human turn(s) condensed — latest human turns preserved below] …";
+  const spineBudget = Math.max(
+    240,
+    maxChars - headerText.length - (boundedPinText ? boundedPinText.length + 1 : 0) - ellipsisLine.length - 16,
+  );
+  const firstMax = Math.max(60, Math.floor(spineBudget * 0.25));
+  const firstRow = promptRows[0]!.length > firstMax
+    ? `${promptRows[0]!.slice(0, firstMax - 1).trimEnd()}…`
     : promptRows[0]!;
+  const fitSingleRowPreservingTail = (row: string, maxLen: number): string => {
+    if (row.length <= maxLen) return row;
+    if (maxLen <= 40) return row.slice(-maxLen);
+    const headLen = Math.floor((maxLen - 5) * 0.45);
+    const tailLen = maxLen - 5 - headLen;
+    return `${row.slice(0, headLen).trimEnd()} … ${row.slice(-tailLen).trimStart()}`;
+  };
   const newestRows: string[] = [];
   let used = firstRow.length + 1;
   for (let i = promptRows.length - 1; i >= 1; i -= 1) {
     const row = promptRows[i]!;
-    if (used + row.length + 1 <= budget) {
+    if (used + row.length + 1 <= spineBudget) {
       newestRows.unshift(row);
       used += row.length + 1;
     } else if (newestRows.length === 0) {
-      const avail = Math.max(120, budget - used - 4);
-      newestRows.unshift(`${row.slice(0, avail).trimEnd()}…`);
+      const avail = Math.max(80, spineBudget - used - 2);
+      newestRows.unshift(fitSingleRowPreservingTail(row, avail));
       break;
     } else {
       break;
@@ -245,9 +294,12 @@ export function formatLivingIntentCapsule(spine: { count: number; totalHumanProm
   }
   const elidedCount = Math.max(0, promptRows.length - 1 - newestRows.length);
   const boundedSpine = elidedCount > 0
-    ? [firstRow, `… [${elidedCount} earlier human turn(s) condensed — latest human turns preserved below] …`, ...newestRows].join("\n")
+    ? [firstRow, ellipsisLine, ...newestRows].join("\n")
     : [firstRow, ...newestRows].join("\n");
-  return [...headerLines, boundedSpine, ...pinLines].join("\n");
+  const assembled = boundedPinText
+    ? [headerText, boundedSpine, boundedPinText].join("\n")
+    : [headerText, boundedSpine].join("\n");
+  return assembled.length <= maxChars ? assembled : assembled.slice(0, maxChars);
 }
 
 function computeFileTag8(absPath: string): string | undefined {
@@ -438,9 +490,12 @@ export function executeIntentBet(rawArgs: unknown, ctx: any, store: CouncilKvSto
         "intent.bet({ id?, bet, defaultRejected, killSignal, oracleUsed? }) requires `bet`, `defaultRejected` (which standard textbook default this domain's constraints forced us to reject — catches post-hoc template decoration), and `killSignal` (what outside observation or break-cliff kills this bet).",
     };
   }
-  const rawStatus = String(obj.status ?? prev?.status ?? "active").trim().toLowerCase();
+  const claimChanged = Boolean(prev && obj.bet !== undefined && bet !== prev.bet);
+  const rawStatus = String(obj.status ?? (claimChanged ? "active" : prev?.status) ?? "active").trim().toLowerCase();
   const status = (["active", "validated", "killed"].includes(rawStatus) ? rawStatus : "active") as IntentBetRecord["status"];
-  const oracleUsed = typeof obj.oracleUsed === "string" && obj.oracleUsed.trim() ? obj.oracleUsed.trim() : prev?.oracleUsed;
+  const oracleUsed = typeof obj.oracleUsed === "string" && obj.oracleUsed.trim()
+    ? obj.oracleUsed.trim()
+    : (claimChanged ? undefined : prev?.oracleUsed);
   const unprovedCoupling = typeof obj.unprovedCoupling === "string" && obj.unprovedCoupling.trim()
     ? obj.unprovedCoupling.trim()
     : prev?.unprovedCoupling;

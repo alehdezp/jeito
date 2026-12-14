@@ -109,6 +109,7 @@ export interface UnresolvedBroadSuiteEntry {
   narrowedPasses: Array<{ cmd: string; seq: number }>;
   lastNarrowedCmd?: string;
   passedFiles?: string[];
+  canClearByFileAccumulation?: boolean;
 }
 
 export interface CompletionGateSnapshot {
@@ -975,7 +976,7 @@ function cleanTestFilePath(raw: string): string {
     .replace(/^['"`(]+|['"`),;:]+$/g, "")
     .replace(/^file:\/\//i, "")
     .replace(/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/@fs)?(?=\/)/i, "")
-    .replace(/^\d{2,5}(?=\/(?:Users|home|private|tmp|var|opt|workspace|src|frontend|backend|packages|extensions|apps)\b)/, "")
+    .replace(/^\d{2,5}(?=\/(?:Users|home|private|tmp|var|opt|workspaces?)\/)/, "")
     .replace(/\\/g, "/")
     .replace(/^\.\//, "")
     .replace(/::.*$/, "")
@@ -1935,18 +1936,36 @@ export function createCompletionClaimGate() {
       const cleanBroadCmd = testOnlySegments.length > 0
         ? testOnlySegments.join(" && ").replace(/\s+/g, " ").trim()
         : cmd.replace(/\s+/g, " ").trim().slice(0, 240);
+      const segParseds = testOnlySegments.map((s) => parseTestCommand(s)).filter((p) => p.isTest);
+      const allSegmentsExplicitFilesOnly =
+        segParseds.length > 0
+        && segParseds.every((p) => !p.isBroadPackageRun && p.globs.length === 0 && p.files.length > 0);
+      const aggregatedChainFiles: string[] = [];
+      if (allSegmentsExplicitFilesOnly) {
+        for (const sp of segParseds) {
+          const pfx = sp.prefixDir ? sp.prefixDir.replace(/\/+$/, "") : "";
+          for (const f of sp.files) {
+            const nf = normalizeTrackPath(f);
+            const qualified = pfx && !nf.startsWith(`${pfx}/`) && !nf.startsWith("/") ? `${pfx}/${nf}` : nf;
+            if (!aggregatedChainFiles.includes(qualified)) aggregatedChainFiles.push(qualified);
+          }
+        }
+      }
+      const distinctPrefixes = new Set(segParseds.map((p) => p.prefixDir ?? ""));
+      const singlePrefixDir = distinctPrefixes.size === 1 ? parsed.prefixDir : undefined;
       unresolvedBroadSuites.set(mapKey, {
         broadSuiteKey,
         canonicalCwd: effectiveCwd,
         broadCmd: cleanBroadCmd,
-        ...(parsed.prefixDir ? { prefixDir: parsed.prefixDir } : {}),
-        files: [...parsed.files],
+        ...(singlePrefixDir ? { prefixDir: singlePrefixDir } : {}),
+        files: allSegmentsExplicitFilesOnly ? aggregatedChainFiles : [...parsed.files],
         failingKeys: mergedKeys,
         failCount: (existing?.failCount ?? 0) + 1,
         failedAtSeq: seq,
         narrowedPasses: existing ? [...existing.narrowedPasses] : [],
         ...(existing?.lastNarrowedCmd ? { lastNarrowedCmd: existing.lastNarrowedCmd } : {}),
         passedFiles: [],
+        canClearByFileAccumulation: allSegmentsExplicitFilesOnly,
       });
     }
     const attributed = extractFailingTestFilesFromOutput(output, parsed.files);
@@ -2104,14 +2123,29 @@ export function createCompletionClaimGate() {
 
       for (const [mapKey, entry] of Array.from(unresolvedBroadSuites.entries())) {
         if (!cwdsCompatible(entry)) continue;
+        const normFullPassCmd = testSegments
+          .map((s) => s.cmd)
+          .filter(Boolean)
+          .join(" && ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (normFullPassCmd && normFullPassCmd === entry.broadCmd.replace(/\s+/g, " ").trim()) {
+          unresolvedBroadSuites.delete(mapKey);
+          continue;
+        }
         if (broadPassCoversSuite(segParsed, segCmd, entry)) {
           unresolvedBroadSuites.delete(mapKey);
         } else if (narrowedPassTargetsSuite(segParsed, entry)) {
-          if (entry.files.length > 0 && (segParsed.files.length > 0 || segParsed.globs.length > 0)) {
+          if (entry.canClearByFileAccumulation && entry.files.length > 0 && (segParsed.files.length > 0 || segParsed.globs.length > 0)) {
             const segGlobRes = segParsed.globs.map(testGlobToRegExp);
+            const segPfx = segParsed.prefixDir ? segParsed.prefixDir.replace(/\/+$/, "") : "";
+            const qualifiedSegFiles = segParsed.files.map((pf) => {
+              const npf = normalizeTrackPath(pf);
+              return segPfx && !npf.startsWith(`${segPfx}/`) && !npf.startsWith("/") ? `${segPfx}/${npf}` : npf;
+            });
             const newlyCovered = entry.files.filter(
               (ef) =>
-                segParsed.files.some((pf) => pathsMatch(pf, ef))
+                qualifiedSegFiles.some((pf) => pathsMatch(pf, ef))
                 || segGlobRes.some((re) => re.test(normalizeTrackPath(ef))),
             );
             if (newlyCovered.length > 0) {

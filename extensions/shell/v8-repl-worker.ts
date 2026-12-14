@@ -46,7 +46,7 @@ import {
   runProbeFuzz,
   runVerifyPerturb,
 } from "./v8-fuzz-and-perturb.ts";
-import { runVerifyJourney, runVerifyProsecute } from "./v8-prosecute-and-journey.ts";
+import { restoreActiveProsecuteMutations, restoreJourneyGlobalFetch, runVerifyJourney, runVerifyProsecute } from "./v8-prosecute-and-journey.ts";
 import {
   createPatchFactory,
   getPatchOverlayEntry,
@@ -811,6 +811,65 @@ function extractTopLevelBoundNamesAst(code: string, filename = "cell.ts"): Set<s
     }
   }
   return out;
+}
+
+/** AST-exact extraction of top-level runtime `import ... from "..."` statements (ignoring strings/templates/comments & `import type`), pinning relative specifiers to `evalCwd`. */
+function extractPersistableStaticImportsAst(
+  code: string,
+  evalCwd: string,
+  filename = "cell.ts",
+): Array<{ boundNames: string[]; normalizedStatement: string }> {
+  const results: Array<{ boundNames: string[]; normalizedStatement: string }> = [];
+  if (!code.includes("import")) return results;
+  const ts = getTypeScriptSync();
+  if (!ts) return results;
+  const rawStripped = transpileCodemodeRawLiterals(code);
+  const sf = ts.createSourceFile(filename, rawStripped, ts.ScriptTarget.ESNext, true, resolveTsScriptKind(ts, filename));
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt)) continue;
+    const ic = stmt.importClause;
+    if (!ic || ic.isTypeOnly) continue;
+    if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const rawSpec = stmt.moduleSpecifier.text;
+    const resolvedSpec =
+      rawSpec.startsWith("./") || rawSpec.startsWith("../")
+        ? pathToFileURL(resolve(evalCwd, rawSpec)).href
+        : rawSpec;
+    const boundNames: string[] = [];
+    const clauseParts: string[] = [];
+    if (ic.name?.text && !ic.name.text.startsWith("__jeito_")) {
+      boundNames.push(ic.name.text);
+      clauseParts.push(ic.name.text);
+    }
+    const nb = ic.namedBindings;
+    if (nb) {
+      if (ts.isNamespaceImport(nb)) {
+        if (nb.name.text && !nb.name.text.startsWith("__jeito_")) {
+          boundNames.push(nb.name.text);
+          clauseParts.push(`* as ${nb.name.text}`);
+        }
+      } else if (ts.isNamedImports(nb)) {
+        const keptEls: string[] = [];
+        for (const el of nb.elements) {
+          if (el.isTypeOnly) continue;
+          if (el.name.text && !el.name.text.startsWith("__jeito_")) {
+            boundNames.push(el.name.text);
+            keptEls.push(el.propertyName ? `${el.propertyName.text} as ${el.name.text}` : el.name.text);
+          }
+        }
+        if (keptEls.length > 0) {
+          clauseParts.push(`{ ${keptEls.join(", ")} }`);
+        }
+      }
+    }
+    if (boundNames.length > 0 && clauseParts.length > 0) {
+      results.push({
+        boundNames,
+        normalizedStatement: `import ${clauseParts.join(", ")} from ${JSON.stringify(resolvedSpec)};`,
+      });
+    }
+  }
+  return results;
 }
 
 /** AST-exact `import.meta` -> `__jeito_import_meta` rewrite preserving 1:1 lines and never corrupting regex literals, strings, or comments. */
@@ -1789,18 +1848,18 @@ function extractFsPathString(p: unknown): string | null {
 
 function isResolvedSecretFsPath(rawPath: string, baseCwd?: string): boolean {
   if (!rawPath) return false;
-  if (isSecretWorkspacePath(rawPath, { rawFilesystemPath: true })) return true;
   const cwd = baseCwd || evalAls.getStore()?.cwd || process.cwd();
+  if (isSecretWorkspacePath(rawPath, { rawFilesystemPath: true, baseCwd: cwd })) return true;
   const resolvedPath = resolve(cwd, rawPath);
-  if (isSecretWorkspacePath(resolvedPath, { rawFilesystemPath: true })) return true;
+  if (isSecretWorkspacePath(resolvedPath, { rawFilesystemPath: true, baseCwd: cwd })) return true;
   try {
     const real = REAL_FS.realpathSync.native(resolvedPath);
-    if (isSecretWorkspacePath(real, { rawFilesystemPath: true })) return true;
+    if (isSecretWorkspacePath(real, { rawFilesystemPath: true, baseCwd: cwd })) return true;
   } catch {
     try {
       const linkTarget = REAL_FS.readlinkSync(resolvedPath);
       const resolvedTarget = resolve(dirname(resolvedPath), linkTarget);
-      if (isSecretWorkspacePath(resolvedTarget, { rawFilesystemPath: true })) return true;
+      if (isSecretWorkspacePath(resolvedTarget, { rawFilesystemPath: true, baseCwd: cwd })) return true;
     } catch {}
   }
   return false;
@@ -4147,6 +4206,16 @@ export class V8ReplEngine {
         }
       }
       const activeCwd = store?.cwd || this.defaultCwd;
+      if (tool === "read" && res.value && typeof res.value === "object" && !Array.isArray(res.value)) {
+        const argRec = args && typeof args === "object" ? (args as Record<string, unknown>) : undefined;
+        const reqPath = typeof argRec?.path === "string" ? argRec.path : undefined;
+        const reqCwdRaw = typeof argRec?.cwd === "string" && argRec.cwd.trim() ? argRec.cwd.trim() : undefined;
+        const reqCwd = reqCwdRaw ? (isAbsolute(reqCwdRaw) ? reqCwdRaw : resolve(activeCwd, reqCwdRaw)) : activeCwd;
+        try {
+          if (reqPath) Object.defineProperty(res.value, "_requestedPath", { value: reqPath, enumerable: false, configurable: true });
+          Object.defineProperty(res.value, "_requestedCwd", { value: reqCwd, enumerable: false, configurable: true });
+        } catch {}
+      }
       const framePaths = this.framesBridge.getPaths();
       const decorated = decorateToolResult(tool, res.value, {
         cwd: activeCwd,
@@ -5556,6 +5625,7 @@ export class V8ReplEngine {
         cleared.push(t);
       }
       this.heapBindings.delete(t);
+      this.persistedStaticImports.delete(t);
       current.delete(t);
       if (this.internalKeys.has(t)) {
         const origDesc = Object.getOwnPropertyDescriptor(this.baseGlobals, t);
@@ -7059,15 +7129,11 @@ export class V8ReplEngine {
         const runIdsArr = [...alsCtx.readRuns];
         const exportedFns = extractPortableExportedFunctions(req.code, new Set(afterBindings.keys()), this.internalKeys);
         const exportedMap = new Map(exportedFns.map((f) => [f.name, f]));
-        for (const line of req.code.split(/\r?\n/)) {
-          const trimmedImp = line.trim();
-          if (/^import\s+(?!["'`])[\s\S]+\s+from\s+["'`][^"'`]+["'`]\s*;?$/.test(trimmedImp)) {
-            try {
-              const impPrep = prepareReplCode(trimmedImp, "__imp_check__.ts");
-              for (const bn of impPrep.topLevelBoundNames) {
-                this.persistedStaticImports.set(bn, trimmedImp);
-              }
-            } catch {}
+        const importedInCell = new Set<string>();
+        for (const imp of extractPersistableStaticImportsAst(req.code, alsCtx.cwd || this.defaultCwd)) {
+          for (const bn of imp.boundNames) {
+            importedInCell.add(bn);
+            this.persistedStaticImports.set(bn, imp.normalizedStatement);
           }
         }
 
@@ -7075,6 +7141,9 @@ export class V8ReplEngine {
           const existed = beforeBindings?.has(name) ?? false;
           const prevVal = beforeBindings?.get(name);
           const isDeclared = exportedMap.has(name) || freshlyDeclared.has(name) || isBindingDeclaredInCode(req.code, name);
+          if (isDeclared && !importedInCell.has(name)) {
+            this.persistedStaticImports.delete(name);
+          }
           if (!isDeclared && alsCtx.reranNames.has(name)) continue;
           if (!existed || prevVal !== val || isDeclared) {
             const classified = classifyHeapValue(val);
@@ -7178,6 +7247,8 @@ export class V8ReplEngine {
         ...(memory.softLimitExceeded ? { memoryWarning: `REPL worker RSS (${memory.rssMB} MB) exceeded soft limit (${memory.softLimitMB} MB); consider reset().` } : {}),
       };
     } finally {
+      restoreActiveProsecuteMutations();
+      restoreJourneyGlobalFetch();
       if (prevDataPathEnv === undefined) {
         delete process.env.JEITO_DATA_PATH;
       } else {
@@ -7200,6 +7271,8 @@ export class V8ReplEngine {
   }
 
   close(): void {
+    restoreActiveProsecuteMutations();
+    restoreJourneyGlobalFetch();
     this.framesBridge.close();
     this.restoreHostWebGlobals();
     try {

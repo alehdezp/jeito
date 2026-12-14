@@ -886,7 +886,7 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
   function resolveCallableMcpSibling(tool: PiToolInfoLike): PiToolInfoLike {
     if (tool.exposure !== "model-only" || !tool.name.startsWith("mcp__")) return tool;
     const ident = toCodemodeIdentifier(tool.name);
-    const sibling = pi.getAllTools().find(other =>
+    const siblings = pi.getAllTools().filter(other =>
       other.name !== tool.name
       && other.name.startsWith("mcp__")
       && other.exposure !== "model-only"
@@ -894,7 +894,7 @@ export default function tooltapExtension(rawPi: ExtensionAPI, options?: TooltapO
       && toolPolicy(policyState, other.name).access !== "disabled"
       && toCodemodeIdentifier(other.name) === ident,
     );
-    return sibling ?? tool;
+    return siblings.length === 1 ? siblings[0]! : tool;
   }
 
   function nextStepGuidance(names: readonly string[]): string {
