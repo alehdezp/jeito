@@ -56,10 +56,27 @@ function ensureProcessRollbackHooks(): void {
   });
 }
 
-export function restoreJourneyGlobalFetch(): void {
-  if (globalThis.fetch !== BASE_GLOBAL_FETCH) {
-    globalThis.fetch = BASE_GLOBAL_FETCH;
+let journeyFetchInstalled = false;
+let savedPreJourneyFetch: typeof globalThis.fetch = BASE_GLOBAL_FETCH;
+
+function installJourneyGlobalFetch(mockFetch: typeof globalThis.fetch): void {
+  if (!journeyFetchInstalled) {
+    savedPreJourneyFetch = globalThis.fetch;
   }
+  try {
+    globalThis.fetch = mockFetch;
+    journeyFetchInstalled = true;
+  } catch {}
+}
+
+export function restoreJourneyGlobalFetch(): void {
+  if (!journeyFetchInstalled) return;
+  journeyFetchInstalled = false;
+  try {
+    if (globalThis.fetch !== savedPreJourneyFetch) {
+      globalThis.fetch = savedPreJourneyFetch;
+    }
+  } catch {}
 }
 export interface ProsecuteFaultSpec {
   id?: string;
@@ -643,7 +660,7 @@ async function runVerifyJourneyExclusive<S = any>(rawOpts: unknown): Promise<Jou
       await Promise.resolve();
     };
 
-    if (interceptFetch || opts.fetchResponder) globalThis.fetch = discoveryFetch;
+    if (interceptFetch || opts.fetchResponder) installJourneyGlobalFetch(discoveryFetch);
     try {
       await runWithTimeout(
         (async () => {
@@ -737,7 +754,7 @@ async function runVerifyJourneyExclusive<S = any>(rawOpts: unknown): Promise<Jou
 
     let actionResult: unknown;
     let actionError: string | undefined;
-    if (interceptFetch || opts.fetchResponder) globalThis.fetch = replayFetch;
+    if (interceptFetch || opts.fetchResponder) installJourneyGlobalFetch(replayFetch);
     try {
       await runWithTimeout(
         (async () => {

@@ -264,9 +264,11 @@ export function redactSecretsText(text: string, options: { credentialFile?: bool
     .replace(URL_QUERY_CREDENTIAL_RE, (full, prefix, val) => (
       val === "[REDACTED]" ? full : `${prefix}[REDACTED]`
     ))
-    .replace(ENV_QUOTED_ASSIGNMENT_RE, (full, prefix, quote, val) => (
-      val.trim() === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`
-    ))
+    .replace(ENV_QUOTED_ASSIGNMENT_RE, (full, prefix, dqVal, sqVal) => {
+      const quote = dqVal !== undefined ? "\"" : "'";
+      const val = String(dqVal ?? sqVal ?? "");
+      return val.trim() === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`;
+    })
     .replace(ENV_BARE_ASSIGNMENT_RE, (full, prefix, val) => (
       val === "[REDACTED]" ? full : `${prefix}[REDACTED]`
     ));
