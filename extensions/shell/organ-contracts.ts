@@ -619,6 +619,14 @@ export const ORGAN_CONTRACTS = {
       return { payload: { ...(asObj(a0) ?? {}), ...(asObj(a1) ?? {}) } };
     },
   },
+  "verify.prosecute": {
+    mutates: true,
+    normalize: ([a0, a1]) => ({
+      payload: Array.isArray(a0)
+        ? { faults: a0, ...(typeof a1 === "string" || Array.isArray(a1) ? { suites: a1 } : (asObj(a1) ?? {})) }
+        : { ...(asObj(a0) ?? {}), ...(asObj(a1) ?? {}) },
+    }),
+  },
 
   // 10. tx.*
   "tx.transaction": { bridgeOp: "tx.begin", mutates: true, clientHook: "tx.transaction" },
@@ -1299,6 +1307,16 @@ def _probe_fuzz(self, target_or_opts=None, arbitraries=None, **opts):
     return _rpc("bridge", "probe.fuzz", payload)
 
 _VerifyNs.perturb = _verify_perturb
+def _verify_prosecute(self, faults_or_opts=None, suites=None, **opts):
+    payload = dict(opts)
+    if isinstance(faults_or_opts, dict):
+        payload.update(faults_or_opts)
+    elif isinstance(faults_or_opts, (list, tuple)):
+        payload["faults"] = list(faults_or_opts)
+    if suites is not None:
+        payload["suites"] = suites
+    return _rpc("bridge", "verify.prosecute", payload)
+_VerifyNs.prosecute = _verify_prosecute
 _ProbeNs.fuzz = _probe_fuzz
 
 fs = _FsNs()

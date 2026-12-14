@@ -402,6 +402,8 @@ export const CARDS_TEXTBOOK = [
   'const fuzzed = await probe.fuzz("src/orders/pricing.ts::applyDiscount", [fc.integer({ min: 0, max: 100_000 }), fc.integer({ min: 0, max: 10_000 })], ([c, b], out) => out >= 0 && out <= c);',
   'const splitW = await probe.disagree(modelA, modelB, rowsOrFcArb); // returns exact disagreement witnesses (with .witnesses.sql("SELECT ...")) across competing models, functions, or ?rev=HEAD imports',
   'const pert   = await verify.perturb({ files: ["src/orders/pricing.ts"], sweeps: ["decimal", "reopen", "mutants"], test: "node --test tests/pricing.test.mjs" });',
+  'const pros   = await verify.prosecute({ faults: [{ id: "drop-guard", file: "src/sync.ts", match: "if (aborted) return;", replace: "" }], suites: "npm test" }); // raw-byte SHA256-restored fault kill check (0 redaction corruption, refuses 0-test vacuous filters)',
+  'const jrny   = await verify.journey({ setup: () => ({ acct: "A" }), action: () => runTwoLegSync(), interrupt: ({ state }) => { state.acct = "B"; }, assert: ({ state, requestsAfterInterrupt }) => requestsAfterInterrupt.every((r) => r.headers["x-acct"] === state.acct) });',
   "",
   "// =============================================================================",
   "// 5. LIVE CHROMIUM (ego.* + page.audit()/page.styles()), VISUAL QA & WEB",

@@ -46,6 +46,7 @@ import {
   runProbeFuzz,
   runVerifyPerturb,
 } from "./v8-fuzz-and-perturb.ts";
+import { runVerifyJourney, runVerifyProsecute } from "./v8-prosecute-and-journey.ts";
 import {
   createPatchFactory,
   getPatchOverlayEntry,
@@ -4574,6 +4575,16 @@ export class V8ReplEngine {
           if (prop === "disagree") {
             const activeCwd = evalAls.getStore()?.cwd || engine.defaultCwd;
             return await runProbeDisagree(args[0], args[1], args[2], args[3] as any, { cwd: activeCwd });
+          }
+          if (prop === "prosecute") {
+            if (engine.readOnly) {
+              throw new Error("verify.prosecute is disabled in read-only codemode sessions");
+            }
+            const activeCwd = evalAls.getStore()?.cwd || engine.defaultCwd;
+            return await runVerifyProsecute(args[0], { cwd: activeCwd });
+          }
+          if (prop === "journey") {
+            return await runVerifyJourney(args[0]);
           }
           let payloadArgs: unknown[] = args;
           if (prop === "race") {

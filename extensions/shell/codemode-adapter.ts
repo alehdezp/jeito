@@ -77,6 +77,7 @@ import {
   saveProbeDraft,
 } from "./codemode-probe.ts";
 import { runTrace, runTraceDiff } from "./v8-trace-engine.ts";
+import { runVerifyProsecute } from "./v8-prosecute-and-journey.ts";
 import { defaultSessionsRoot, digestSession, extractSessionErrors, listSessions, liveSessions, peekSession, readSessionTurns, xraySession } from "./codemode-sessions.ts";
 import { containsHarnessRedactedSentinel, isDotGitInternalPath, isRestrictedReadOnlyContext, isSecretWorkspacePath, isSensitiveKeyName, isSensitiveSystemPath, redactSecretsText, redactSecretsValue, redactSourceSafeSecretsText } from "./secret-redactor.ts";
 import { getLabDiff, getLabStatus, isLabCwdSpec, listLabs, promoteLabAsync, resetLab, resolveLabSessionId, syncLabAsync } from "./lab-workspace.ts";
@@ -3635,6 +3636,16 @@ export function registerShellBridgeOps(options: {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   });
+  bridge.set("verify.prosecute", async (args, ctx) => {
+    try {
+      const restricted = isRestricted(ctx);
+      if (restricted) return { ok: false, error: "verify.prosecute is disabled in read-only context" };
+      const safeCwd = resolveContainedSubCwd(args?.cwd, ctx?.cwd, { restricted, ctx });
+      return await runVerifyProsecute({ ...(args ?? {}), cwd: safeCwd }, { cwd: safeCwd });
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
   bridge.set("trace.run", async (args, ctx) => {
     try {
       const restricted = isRestricted(ctx);
@@ -6986,6 +6997,16 @@ export function createCodemodeAdapter(native: any, session: any, options: {
             const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
             const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
             return await runVerifyPerturb({ ...(args ?? {}), cwd: safeCwd }, { cwd: safeCwd });
+          } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) };
+          }
+        });
+        bridge.set("verify.prosecute", async (args, callCtx) => {
+          try {
+            const restricted = isRestrictedReadOnlyContext(callCtx, options.getActiveTools?.());
+            if (restricted) return { ok: false, error: "verify.prosecute is disabled in read-only context" };
+            const safeCwd = resolveContainedSubCwd(args?.cwd, callCtx?.cwd ?? resolvedEffectiveCwd, { restricted, ctx: callCtx });
+            return await runVerifyProsecute({ ...(args ?? {}), cwd: safeCwd }, { cwd: safeCwd });
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) };
           }
