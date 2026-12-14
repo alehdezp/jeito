@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 const execFileP = promisify(execFile);
 const RG_CODE_GLOB = "*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,py,pyi,rs,go,rb,java,kt,swift,c,cc,cpp,h,hpp,cs,php,vue,svelte}";
 import { buildFactualBoundaryInventory } from "../core/boundary-inventory.ts";
+import { analyzeMonolithOwnershipIslands, type MonolithOwnershipReport } from "../core/contested-boundaries.ts";
 import { queryHumanWhyArcs } from "../core/human-why-arcs.ts";
 import { isTestLikePath } from "../core/edges-footer.ts";
 import { isVaultDocPath, resolveMarkdownVaultContext, type MarkdownVaultContext } from "../core/doc-code-index.ts";
@@ -2027,24 +2028,14 @@ export function registerRefsTool(
         const words = clueQ.trim().split(/\s+/).filter(Boolean);
         const looksLikeConceptQuestion = words.length >= 4
           || /^(?:how|where|what|why|when|which)\b/i.test(clueQ.trim());
-        const [spine, conceptRes] = await Promise.all([
-          buildClueSpineTrace({
-            query: clueQ,
-            cwd,
-            limit,
-            sessionId,
-            branchEntries,
-            signal,
-          }),
-          buildConceptClusterReport({
-            query: clueQ,
-            cwd,
-            limit: Math.min(4, limit),
-            sessionId,
-            branchEntries,
-            signal,
-          }).catch(() => undefined),
-        ]);
+        const spine = await buildClueSpineTrace({
+          query: clueQ,
+          cwd,
+          limit,
+          sessionId,
+          branchEntries,
+          signal,
+        });
         const spineHasExactPhrase = spine.ok && /exact phrase/i.test(spine.flowHeader);
         const conceptQueryTerms = [...new Set(
           clueQ
@@ -2058,6 +2049,18 @@ export function registerRefsTool(
         const spineMatchedTermCount = spine.ok
           ? conceptQueryTerms.filter(t => spineTextCorpus.includes(t)).length
           : 0;
+        const needsConceptFallback = !spine.ok
+          || (looksLikeConceptQuestion && !spineHasExactPhrase && !spine.rareAnchorMatched && spineMatchedTermCount < 2);
+        const conceptRes = needsConceptFallback
+          ? await buildConceptClusterReport({
+              query: clueQ,
+              cwd,
+              limit: Math.min(4, limit),
+              sessionId,
+              branchEntries,
+              signal,
+            }).catch(() => undefined)
+          : undefined;
         const spineMeetsConceptBar = spine.ok
           && (
             spineHasExactPhrase
@@ -2070,7 +2073,7 @@ export function registerRefsTool(
           conceptRes
           && conceptRes.ready
           && (
-            (conceptRes.ok && (!spine.ok || (looksLikeConceptQuestion && !spineHasExactPhrase)))
+            (conceptRes.ok && (!spine.ok || (looksLikeConceptQuestion && !spineHasExactPhrase && !spine.rareAnchorMatched && spineMatchedTermCount < 2)))
             || (!spineMeetsConceptBar && conceptRes.lowConfidence)
           ),
         );
@@ -2081,6 +2084,7 @@ export function registerRefsTool(
             target: rawTarget || effectiveInitialTarget,
             conceptCluster: conceptRes,
             ...(spine.ok ? { trace: spine } : {}),
+            ...(spine.candidates ? { candidates: spine.candidates } : {}),
             complete: conceptRes.complete,
           };
           recordLastStructuredResult("refs", rawParams, structuredContent);
@@ -2100,6 +2104,7 @@ export function registerRefsTool(
           status: spine.ok ? ("success" as const) : ("error" as const),
           target: rawTarget,
           trace: spine,
+          ...(spine.candidates ? { candidates: spine.candidates } : {}),
           complete: spine.complete,
           ...(spine.error ? { error: spine.error } : {}),
         };
@@ -3047,6 +3052,7 @@ export function registerRefsTool(
       }
       // Wave E1: Neutral Factual Boundary & Side-Effect Inventory on default refs (NEVER emits "safe to delete")
       const emittedBoundaryLines = new Set<string>();
+      let monolithOwnership: MonolithOwnershipReport | undefined;
       if (!isVaultDocTarget && !targetIsDir && !bridgeTo && !useReach && !signal?.aborted) {
         const rawFilePart = parsedTarget.filePart;
         const symPart = parsedTarget.symbol;
@@ -3064,7 +3070,7 @@ export function registerRefsTool(
         if (targetCanon) {
           try {
             const st = statSync(targetCanon);
-            if (st.size <= 256 * 1024) {
+            if (st.size <= 512 * 1024) {
               const src = readFileSync(targetCanon, "utf8");
               const bRoot = resolveEffectiveProjectRoot(cwd, targetCanon);
               const prodCount = callersRes?.ok
@@ -3097,6 +3103,14 @@ export function registerRefsTool(
                   limit: 2,
                 });
                 for (const line of whyRes.lines) sections.push(line);
+              } catch {}
+              try {
+                const relDisp = relative(cwd, targetCanon) || basename(targetCanon);
+                monolithOwnership = analyzeMonolithOwnershipIslands({
+                  path: relDisp,
+                  rawText: src,
+                  symbol: symPart,
+                });
               } catch {}
             }
           } catch {}
@@ -3216,6 +3230,9 @@ export function registerRefsTool(
           sections.push(`[SnapshotStore: ${seededCallers} caller #HASH${seededCallers === 1 ? "" : "es"} ready]`);
         }
       }
+      if (monolithOwnership) {
+        sections.push("", monolithOwnership.text);
+      }
 
       const subResults = [importsRes, callersRes, docsRes, coupledRes, bridgeRes, reachRes].filter(Boolean);
       const primaryResults = [importsRes, callersRes, docsRes, bridgeRes, reachRes].filter(Boolean);
@@ -3282,6 +3299,7 @@ export function registerRefsTool(
         ...(bridgeRes ? { bridge: bridgeRes } : {}),
         ...(reachRes ? { reach: reachRes } : {}),
         ...(neighborhoodRes?.ok ? { neighborhood: neighborhoodRes } : {}),
+        ...(monolithOwnership ? { ownership: monolithOwnership } : {}),
         ...(vaultRes ? { vault: vaultRes } : {}),
         ...(astSites.length > 0 ? { sites: astSites } : {}),
         ...(astShapes.length > 0 ? { shapes: astShapes } : {}),

@@ -39,6 +39,7 @@ import {
   type RuleConfigFinding,
 } from "./rule-reachability.ts";
 import { buildStateMap, stripCommentsPreserveLines, type StateMapResult } from "./state-map.ts";
+import { auditContestedBoundariesOnDiff, type ContestedBoundariesDiffReport } from "./contested-boundaries.ts";
 export { auditOrphanAddedConfigKeys, auditRuleConfigReachability, classifyNonCodeFileRole, type OrphanConfigKeyFinding, type RuleConfigFinding };
 
 const execFileP = promisify(execFile);
@@ -176,7 +177,11 @@ export interface SeamAlert {
     | "rule-reader-guarded"
     | "orphan-config-key"
     | "shared-state-writers"
-    | "incomplete-extraction";
+    | "incomplete-extraction"
+    | "tramp-data-forwarding"
+    | "post-await-unguarded-sink"
+    | "competing-state-authority"
+    | "entrypoint-cone-growth";
   severity: "blocker" | "warning";
   message: string;
   paths?: string[];
@@ -200,6 +205,7 @@ export interface SeamDigestData {
   promises?: ArchitecturalPromisesResult;
   ruleConfigFindings?: RuleConfigFinding[];
   stateMaps?: StateMapResult[];
+  contestedBoundaries?: ContestedBoundariesDiffReport;
   scanned: number;
   capped: boolean;
   timedOut: boolean;
@@ -2947,6 +2953,67 @@ export async function computeSeamDigest(options: SeamDigestOptions): Promise<Sea
     } catch {}
   }
 
+  // 0L. Polyglot Contested-Boundary Physics (tramp-data forwarding + upstream counterevidence,
+  //     post-await unguarded sinks, competing state/timer authority, cross-feature barrel cones)
+  let contestedBoundaries: ContestedBoundariesDiffReport | undefined;
+  if (changedProdCodePaths.length > 0 && !options.signal?.aborted) {
+    try {
+      const boundaryInputs = changedProdCodePaths
+        .slice(0, 30)
+        .map((rel) => ({
+          path: rel,
+          status: entryStatusByRel.get(rel) ?? "M",
+          content: getChangedText(rel) ?? "",
+          addedRanges: addedRanges.get(rel),
+        }))
+        .filter((f) => f.content.length > 0);
+      const cb = auditContestedBoundariesOnDiff({ root: canonRoot, files: boundaryInputs });
+      const hasAny =
+        cb.trampData.length > 0
+        || cb.postAwaitSinks.length > 0
+        || cb.competingAuthority.length > 0
+        || cb.barrelConeWarnings.length > 0;
+      if (hasAny) {
+        contestedBoundaries = cb;
+        for (const td of cb.trampData.slice(0, 3)) {
+          const counterNote = td.upstreamCounterevidence.length > 0
+            ? ` (counterevidence: ${td.upstreamCounterevidence.join("; ")} — do not blindly move owner down without preserving upstream consumer)`
+            : "";
+          alerts.push({
+            kind: "tramp-data-forwarding",
+            severity: "warning",
+            message: `[tramp-data-forwarding] ${td.path}:${td.line} (\`${td.symbol}\`): forwards ${td.forwardedUntouched.length}/${td.totalParams} params untouched (${Math.round(td.forwardingRatio * 100)}%${td.hookBagParams > 0 ? `, ${td.hookBagParams} hook-return bags` : ""})${counterNote}`,
+            paths: [td.path],
+          });
+        }
+        for (const sink of cb.postAwaitSinks.slice(0, 3)) {
+          alerts.push({
+            kind: "post-await-unguarded-sink",
+            severity: "warning",
+            message: `[post-await-unguarded-sink] ${sink.path}:${sink.sinkLine} (\`${sink.symbol}\`, await @ L${sink.awaitLine}): mutates state/dispatches after suspension without epoch/abort guard — \`${sink.sinkPreview}\``,
+            paths: [sink.path],
+          });
+        }
+        for (const ca of cb.competingAuthority.slice(0, 2)) {
+          alerts.push({
+            kind: "competing-state-authority",
+            severity: "warning",
+            message: `[competing-state-authority] ${ca.path}: ${ca.stateSlots} local useStates + manual AbortController/generation alongside store/sync (${ca.importedStoreOrSync.join(", ")}) — check whether state authority is duplicated`,
+            paths: [ca.path],
+          });
+        }
+        for (const bw of cb.barrelConeWarnings.slice(0, 2)) {
+          alerts.push({
+            kind: "entrypoint-cone-growth",
+            severity: "warning",
+            message: `[entrypoint-cone-growth] ${bw.path}:${bw.line}: ${bw.detail}`,
+            paths: [bw.path],
+          });
+        }
+      }
+    } catch {}
+  }
+
   const seams: SeamDigestData = {
     alerts,
     ...(untrackedArtifacts.length > 0 ? { untrackedArtifacts } : {}),
@@ -2963,6 +3030,7 @@ export async function computeSeamDigest(options: SeamDigestOptions): Promise<Sea
     ...(promisesRes && (promisesRes.activePromises.length > 0 || promisesRes.skippedBuiltin) ? { promises: promisesRes } : {}),
     ...(ruleConfigFindings.length > 0 ? { ruleConfigFindings } : {}),
     ...(stateMaps.length > 0 ? { stateMaps } : {}),
+    ...(contestedBoundaries ? { contestedBoundaries } : {}),
     scanned,
     capped,
     timedOut,

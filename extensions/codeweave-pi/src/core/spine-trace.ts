@@ -50,6 +50,10 @@ const CLUE_STOP_WORDS = new Set([
   "a", "an", "the", "to", "in", "on", "of", "for", "and", "or", "is", "are", "was", "were",
   "be", "been", "with", "from", "by", "at", "as", "it", "its", "this", "that", "into",
   "how", "does", "what", "where", "when", "why", "which", "who", "do", "not", "no", "can",
+  "after", "before", "another", "other", "start", "starts", "started", "work", "working",
+  "get", "gets", "getting", "got", "add", "added", "adding", "know", "knows", "still",
+  "happen", "happens", "happened", "make", "makes", "made", "use", "used", "using",
+  "harness", "system", "codebase", "project", "application", "repo", "repository",
 ]);
 
 export type TraceTag = "ENTRY" | "DECL" | "WRITE" | "DERIVE" | "GUARD" | "SINK" | "CLUE" | "FEEDER" | "CALLER";
@@ -101,10 +105,27 @@ export interface PropFeeder {
   isTest: boolean;
 }
 
+export interface SpineCandidateContinuation {
+  owner: string;
+  path: string;
+  symbol?: string;
+  hash?: string;
+  startLine: number;
+  endLine: number;
+  matchedTokens: string[];
+  score: number;
+  next: {
+    tool: "read";
+    args: { path: string };
+  };
+}
+
 export interface SpineTraceResult {
   ok: boolean;
   kind: "clue_spine" | "value_trace";
   query: string;
+  rareAnchorMatched?: boolean;
+  candidates?: SpineCandidateContinuation[];
   anchor?: {
     path: string;
     canonicalPath: string;
@@ -450,8 +471,8 @@ function pathTierScore(relPath: string): number {
   const norm = relPath.replace(/\\/g, "/").toLowerCase();
   if (isTestLikePath(norm)) return -8;
   if (SCRIPT_OR_BENCH_RE.test(norm)) return -4;
-  if (/(?:^|\/)(?:src|app|backend|frontend|lib|pkg|internal|core|server|client|api)\//.test(norm)) return 6;
-  if (/(?:^|\/)scripts?\//.test(norm)) return 3;
+  if (/(?:^|\/)scripts?\//.test(norm)) return -1;
+  if (/(?:^|\/)(?:src|app|backend|frontend|lib|pkg|internal|core|server|client|api|extensions|packages|crates|services|cmd)\//.test(norm)) return 6;
   return 2;
 }
 
@@ -667,10 +688,12 @@ export async function buildClueSpineTrace(request: {
 
   const addCandidateHit = (absPath: string, line: number, text: string, weight: number, symbolHint?: string) => {
     if (!CODE_SOURCE_EXT_RE.test(absPath)) return;
-    const effectiveWeight = isImportOrReexportLine(text) ? Math.max(0.5, weight * 0.15) : weight;
     let canon = absPath;
     try { canon = canonicalExistingPath(absPath); } catch {}
     const rel = displayPath(cwd, canon);
+    const isTestFile = isTestLikePath(rel);
+    const importScaled = isImportOrReexportLine(text) ? Math.max(0.5, weight * 0.15) : weight;
+    const effectiveWeight = isTestFile ? importScaled * 0.28 : importScaled;
     let cand = byFile.get(canon);
     if (!cand) {
       cand = {
@@ -678,7 +701,7 @@ export async function buildClueSpineTrace(request: {
         relPath: rel,
         score: pathTierScore(rel),
         peakWeight: 0,
-        isTest: isTestLikePath(rel),
+        isTest: isTestFile,
         hitLines: [],
       };
       byFile.set(canon, cand);
@@ -690,7 +713,7 @@ export async function buildClueSpineTrace(request: {
         cand.score += (effectiveWeight - cand.peakWeight) + (cand.hitLines.length > 1 ? 3 : 0);
         cand.peakWeight = effectiveWeight;
       } else if (cand.hitLines.length <= 4) {
-        cand.score += isImportOrReexportLine(text) ? 0.45 : 3;
+        cand.score += isImportOrReexportLine(text) ? 0.45 : (isTestFile ? 0.8 : 3);
       }
     }
     if (symbolHint && !cand.symbolHint) cand.symbolHint = symbolHint;
@@ -701,38 +724,66 @@ export async function buildClueSpineTrace(request: {
     const inStr = isStringLiteralLine(h.text, query);
     addCandidateHit(abs, h.line, h.text, inStr ? 34 : 22);
   }
+  const prodExactHits = exactHits.filter((h) => !isTestLikePath(h.path));
 
   // Incorporate pi-nav ranked targets if present
   const rankedTargets = Array.isArray(piNavRanked?.structured?.data?.targets)
     ? (piNavRanked!.structured!.data!.targets as any[])
     : [];
+  const isNaturalQuestion = tokens.length >= 3 && /\s/.test(query);
+  const bm25Scale = prodExactHits.length > 0 ? 1 : (isNaturalQuestion ? 0.35 : 1);
   for (let idx = 0; idx < Math.min(rankedTargets.length, 6); idx++) {
     const t = rankedTargets[idx];
     const p = String(t?.path ?? "").trim();
     const ln = Number(t?.line ?? 0);
     if (!p || ln < 1) continue;
     const abs = isAbsolute(p) ? p : resolve(projectRoot, p);
-    addCandidateHit(abs, ln, String(t?.symbol ?? ""), Math.max(4, 14 - idx * 2), typeof t?.symbol === "string" ? t.symbol : undefined);
+    addCandidateHit(abs, ln, String(t?.symbol ?? ""), Math.max(2, (14 - idx * 2) * bm25Scale), typeof t?.symbol === "string" ? t.symbol : undefined);
   }
 
   // If exact phrase missed (feature phrase like "inside a trip choices URL sync"), score multi-token co-occurrence!
-  if (exactHits.length === 0 && tokens.length >= 2) {
-    // Also try longest 2-word literal subphrases + rarest individual tokens in parallel
-    const sortedTokens = [...tokens].sort((a, b) => b.length - a.length);
-    const probeTokens = sortedTokens.slice(0, 4);
+  let rareAnchorMatched = prodExactHits.length > 0;
+  const tokenIdfMap = new Map<string, number>();
+  if (prodExactHits.length === 0 && tokens.length >= 2) {
+    // One canonical probe per query concept (no stem double-counting!), matching inflections
+    // and optional hyphenation on `re*` compounds (`rerun` <-> `re-run`, `reopen` <-> `re-open`).
+    const probeSpecs = [...tokens]
+      .sort((a, b) => b.length - a.length)
+      .slice(0, 6)
+      .map((tok) => {
+        const stem = tok.replace(/(?:ing|ed|es|s)$/, "");
+        const root = stem.length >= 4 ? stem : tok;
+        const reHyphen = /^re[a-z]{3,}$/.test(tok) ? `re-?${escapeRe(tok.slice(2))}` : null;
+        const parts = [...new Set([escapeRe(tok), escapeRe(root), ...(reHyphen ? [reHyphen] : [])])];
+        const rgPat = parts.length === 1 ? parts[0]! : `(?:${parts.join("|")})`;
+        const matcher = new RegExp(rgPat, "i");
+        return { tok, rgPat, fixed: parts.length === 1 && !reHyphen, matcher };
+      });
+    const probeTokens = probeSpecs.map((s) => s.tok);
+    const matcherByTok = new Map(probeSpecs.map((s) => [s.tok, s.matcher]));
     const tokenHitsList = await Promise.all(
-      probeTokens.map(tok =>
+      probeSpecs.map(({ tok, rgPat, fixed }) =>
         runRgCodeSearch({
           projectRoot,
-          pattern: tok,
-          fixed: true,
+          pattern: rgPat,
+          fixed,
           ignoreCase: true,
-          maxCountPerFile: 5,
+          maxCountPerFile: 45,
           signal: request.signal,
           timeoutMs: 1_200,
         }).then(hits => ({ tok, hits })),
       ),
     );
+    for (const { tok, hits } of tokenHitsList) {
+      const prodFilesForTok = new Set(
+        hits
+          .map((h) => h.path)
+          .filter((p) => CODE_SOURCE_EXT_RE.test(p) && !isTestLikePath(p)),
+      ).size;
+      const idf = prodFilesForTok > 0 ? 16 / Math.log2(2 + prodFilesForTok) : 0;
+      tokenIdfMap.set(tok, idf);
+      if (prodFilesForTok > 0 && prodFilesForTok <= 35) rareAnchorMatched = true;
+    }
     const fileTokenSets = new Map<string, Set<string>>();
     const fileHitBuffer = new Map<string, Array<{ line: number; text: string; tok: string }>>();
     for (const { tok, hits } of tokenHitsList) {
@@ -749,25 +800,85 @@ export async function buildClueSpineTrace(request: {
         buf.push({ line: h.line, text: h.text, tok });
       }
     }
+    // Feed rarest-token co-occurrence lines into fileHitBuffer so large 2,500L+ files where
+    // frequent words saturated `-m 45` early still get their co-occurring lines evaluated cleanly!
+    const sortedByRarity = [...probeTokens]
+      .filter((t) => (tokenIdfMap.get(t) ?? 0) > 0)
+      .sort((a, b) => (tokenIdfMap.get(b) ?? 0) - (tokenIdfMap.get(a) ?? 0));
+    if (sortedByRarity.length >= 2) {
+      const rarest = sortedByRarity[0]!;
+      const rarestPat = probeSpecs.find((s) => s.tok === rarest)?.rgPat ?? escapeRe(rarest);
+      const peers = sortedByRarity
+        .slice(1, 5)
+        .map((t) => probeSpecs.find((s) => s.tok === t)?.rgPat ?? escapeRe(t))
+        .join("|");
+      const rareRe = `${rarestPat}.{0,65}(?:${peers})|(?:${peers}).{0,65}${rarestPat}`;
+      const coHits = await runRgCodeSearch({
+        projectRoot,
+        pattern: rareRe,
+        fixed: false,
+        ignoreCase: true,
+        maxCountPerFile: 12,
+        signal: request.signal,
+        timeoutMs: 1_000,
+      });
+      for (const ch of coHits) {
+        if (!CODE_SOURCE_EXT_RE.test(ch.path)) continue;
+        const abs = isAbsolute(ch.path) ? ch.path : resolve(projectRoot, ch.path);
+        let canon = abs;
+        try { canon = canonicalExistingPath(abs); } catch {}
+        let tset = fileTokenSets.get(canon);
+        if (!tset) { tset = new Set(); fileTokenSets.set(canon, tset); }
+        let buf = fileHitBuffer.get(canon);
+        if (!buf) { buf = []; fileHitBuffer.set(canon, buf); }
+        for (const pt of probeTokens) {
+          if (matcherByTok.get(pt)?.test(ch.text)) {
+            tset.add(pt);
+            buf.push({ line: ch.line, text: ch.text, tok: pt });
+          }
+        }
+      }
+    }
     for (const [canon, tset] of fileTokenSets) {
       const rel = displayPath(cwd, canon);
       const relLow = rel.toLowerCase();
       let pathBonus = 0;
-      for (const tok of tokens) {
-        if (relLow.includes(tok)) {
+      for (const tok of probeTokens) {
+        if (matcherByTok.get(tok)?.test(relLow)) {
           tset.add(tok);
-          pathBonus += 4;
+          const tokIdf = tokenIdfMap.get(tok) ?? 3;
+          pathBonus += Math.min(8, tokIdf * 0.75);
         }
       }
-      if (tset.size < Math.min(2, probeTokens.length)) continue;
+      const idfSum = [...tset].reduce((acc, t) => acc + (tokenIdfMap.get(t) ?? 3), 0);
+      if (tset.size < Math.min(2, tokens.length) && idfSum < 9) continue;
       const buf = fileHitBuffer.get(canon) ?? [];
+      // Compute tight +-40-line locality window bonus so 3 query concepts inside ONE function
+      // decisively beat 3 concepts scattered 5,000 lines apart in a giant file!
       // Pick lines that match the most tokens or sit closest to other matched tokens
       // Penalize import/reexport lines (0.15x) so logic bodies always beat top-of-file imports.
       const scoredLines = buf
         .map(b => {
-          const low = b.text.toLowerCase();
-          const lineTokCount = tokens.filter(t => low.includes(t)).length;
-          const base = tset.size * 5 + lineTokCount * 4 + pathBonus;
+          let lineIdf = 0;
+          let declOrMutBonus = 0;
+          for (const t of probeTokens) {
+            if (matcherByTok.get(t)?.test(b.text)) {
+              const w = tokenIdfMap.get(t) ?? 3;
+              lineIdf += w;
+              if (
+                w >= 4.5
+                && new RegExp(`\\b(?:const|let|var|function|export\\s+function)\\s+\\w*${escapeRe(t)}\\w*|\\b\\w*${escapeRe(t)}\\w*\\.(?:push|set|delete|add|clear)\\s*\\(`, "i").test(b.text)
+              ) {
+                declOrMutBonus += w * 1.4;
+              }
+            }
+          }
+          const nearbyToks = new Set<string>();
+          for (const other of buf) {
+            if (Math.abs(other.line - b.line) <= 40) nearbyToks.add(other.tok);
+          }
+          const localityIdf = [...nearbyToks].reduce((acc, t) => acc + (tokenIdfMap.get(t) ?? 2.5), 0);
+          const base = idfSum * 0.9 + tset.size * 3.5 + localityIdf * 1.45 + lineIdf * 1.35 + declOrMutBonus + pathBonus;
           const weight = isImportOrReexportLine(b.text) ? Math.max(0.5, base * 0.15) : base;
           return { ...b, weight };
         })
@@ -1013,10 +1124,41 @@ export async function buildClueSpineTrace(request: {
     `[SnapshotStore: ${primary.relPath}#${rendered.hash} ready (${rendered.seenLines.length} visible lines across ${rendered.islands.length} island${rendered.islands.length === 1 ? "" : "s"}; unseen gaps guarded)]`,
   );
 
+  const candidates: SpineCandidateContinuation[] = rankedFiles.slice(0, 4).map((cand, idx) => {
+    const bestHit = [...cand.hitLines].sort((a, b) => {
+      const aImp = isImportOrReexportLine(a.text) ? 1 : 0;
+      const bImp = isImportOrReexportLine(b.text) ? 1 : 0;
+      return aImp - bImp || b.weight - a.weight || a.line - b.line;
+    })[0];
+    const ln = idx === 0 ? primaryHitLine : (bestHit?.line ?? 1);
+    const sLn = idx === 0 ? symStart : Math.max(1, ln - 25);
+    const eLn = idx === 0 ? symEnd : ln + 45;
+    const matchedTokens = tokens.filter((t) =>
+      cand.relPath.toLowerCase().includes(t) || cand.hitLines.some((h) => h.text.toLowerCase().includes(t)),
+    );
+    const sym = idx === 0 ? symName : cand.symbolHint;
+    return {
+      owner: sym ? `${cand.relPath}::${sym}` : `${cand.relPath}:${ln}`,
+      path: cand.relPath,
+      ...(sym ? { symbol: sym } : {}),
+      ...(idx === 0 ? { hash: rendered.hash } : {}),
+      startLine: sLn,
+      endLine: eLn,
+      matchedTokens,
+      score: Number(cand.score.toFixed(2)),
+      next: {
+        tool: "read" as const,
+        args: { path: `${cand.relPath}:${sLn}..${Math.min(eLn, sLn + 160)}` },
+      },
+    };
+  });
+
   return {
     ok: true,
     kind: "clue_spine",
     query,
+    rareAnchorMatched,
+    candidates,
     anchor: {
       path: primary.relPath,
       canonicalPath: primary.absPath,
