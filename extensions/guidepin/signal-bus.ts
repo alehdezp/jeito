@@ -447,18 +447,26 @@ function stripCommentsAndStringsForOpScan(line: string): string {
  * `metadata: { amountCents }` or type declarations must never false-trigger money hooks.
  */
 export function hasMoneyScalingArithmetic(lines: readonly string[]): boolean {
-  let sawMoneyDomain = false;
-  let sawArithmeticOrRounding = false;
-  for (const rawLine of lines) {
-    const cleaned = stripCommentsAndStringsForOpScan(rawLine).trim();
+  const moneyLineIndices: number[] = [];
+  const arithLineIndices: number[] = [];
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const cleaned = stripCommentsAndStringsForOpScan(lines[idx] ?? "").trim();
     if (!cleaned) continue;
-    if (hasMoneyDomainTerm(cleaned)) {
-      sawMoneyDomain = true;
+    // Strip passive JSX prop forwarding (`tripCurrency={props.tripCurrency}`) and pure signature/interface lines
+    // so forwarding money props near unrelated UI pixel layout math (`Math.round(width / 2)`) never false-triggers.
+    const domainScanLine = cleaned
+      .replace(/\b[A-Za-z_$][\w$]*\s*=\s*\{\s*[A-Za-z_$][\w$?.]*\s*\}/g, "")
+      .replace(/^(?:export\s+)?(?:function|interface|type)\s+[A-Za-z_$][\w$]*\s*[<(][^{;]*[)>]?\s*(?::\s*[^{;=]+)?\{?$/, "");
+    const hasDomain = Boolean(domainScanLine.trim()) && hasMoneyDomainTerm(domainScanLine);
+    const hasArith = MONEY_ARITH_OR_ROUNDING_RE.test(cleaned);
+    if (hasDomain && hasArith) return true;
+    if (hasDomain) moneyLineIndices.push(idx);
+    if (hasArith) arithLineIndices.push(idx);
+  }
+  for (const mIdx of moneyLineIndices) {
+    for (const aIdx of arithLineIndices) {
+      if (Math.abs(mIdx - aIdx) <= 2) return true;
     }
-    if (MONEY_ARITH_OR_ROUNDING_RE.test(cleaned)) {
-      sawArithmeticOrRounding = true;
-    }
-    if (sawMoneyDomain && sawArithmeticOrRounding) return true;
   }
   return false;
 }

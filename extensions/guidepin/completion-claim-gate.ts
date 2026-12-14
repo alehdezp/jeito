@@ -108,6 +108,7 @@ export interface UnresolvedBroadSuiteEntry {
   failedAtSeq: number;
   narrowedPasses: Array<{ cmd: string; seq: number }>;
   lastNarrowedCmd?: string;
+  passedFiles?: string[];
 }
 
 export interface CompletionGateSnapshot {
@@ -973,6 +974,8 @@ function cleanTestFilePath(raw: string): string {
     .trim()
     .replace(/^['"`(]+|['"`),;:]+$/g, "")
     .replace(/^file:\/\//i, "")
+    .replace(/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/@fs)?(?=\/)/i, "")
+    .replace(/^\d{2,5}(?=\/(?:Users|home|private|tmp|var|opt|workspace|src|frontend|backend|packages|extensions|apps)\b)/, "")
     .replace(/\\/g, "/")
     .replace(/^\.\//, "")
     .replace(/::.*$/, "")
@@ -1116,7 +1119,9 @@ function extractFailingTestFilesFromOutput(output: string, invokedFiles: readonl
   const cleaned = stripAnsi(output);
   const found = new Set<string>();
   for (const rawLine of cleaned.split(/\r?\n/)) {
-    const line = rawLine.trim();
+    const line = rawLine
+      .trim()
+      .replace(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/@fs)?(?=\/)/gi, "");
     if (!line || PASSING_OUTPUT_LINE_RE.test(line)) continue;
     if (!FAILURE_OUTPUT_LINE_RE.test(line)) continue;
     TEST_FILE_TOKEN_RE.lastIndex = 0;
@@ -1941,6 +1946,7 @@ export function createCompletionClaimGate() {
         failedAtSeq: seq,
         narrowedPasses: existing ? [...existing.narrowedPasses] : [],
         ...(existing?.lastNarrowedCmd ? { lastNarrowedCmd: existing.lastNarrowedCmd } : {}),
+        passedFiles: [],
       });
     }
     const attributed = extractFailingTestFilesFromOutput(output, parsed.files);
@@ -2101,9 +2107,22 @@ export function createCompletionClaimGate() {
         if (broadPassCoversSuite(segParsed, segCmd, entry)) {
           unresolvedBroadSuites.delete(mapKey);
         } else if (narrowedPassTargetsSuite(segParsed, entry)) {
-          // Single-file or partial subset pass that does not cover a failed broad/multi-file suite
-          // (e.g. `npm test` failed -> `node --test tests/a.test.mjs`, or multi-file `node --test a b` -> solo `node --test b`)
-          // counts as narrowed re-verification until the broad suite passes cleanly.
+          if (entry.files.length > 0 && (segParsed.files.length > 0 || segParsed.globs.length > 0)) {
+            const segGlobRes = segParsed.globs.map(testGlobToRegExp);
+            const newlyCovered = entry.files.filter(
+              (ef) =>
+                segParsed.files.some((pf) => pathsMatch(pf, ef))
+                || segGlobRes.some((re) => re.test(normalizeTrackPath(ef))),
+            );
+            if (newlyCovered.length > 0) {
+              const mergedPassed = new Set([...(entry.passedFiles ?? []), ...newlyCovered.map(normalizeTrackPath)]);
+              entry.passedFiles = [...mergedPassed];
+              if (entry.files.every((ef) => mergedPassed.has(normalizeTrackPath(ef)))) {
+                unresolvedBroadSuites.delete(mapKey);
+                continue;
+              }
+            }
+          }
           entry.narrowedPasses.push({ cmd: segCmd, seq });
           entry.lastNarrowedCmd = segCmd;
         }

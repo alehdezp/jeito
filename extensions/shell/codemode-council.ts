@@ -8,7 +8,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 const AUTOMATED_WAKE_RE =
-  /^\s*(?:\/steer\b|steer:|Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)|Persistent specialist\s+"[^"]+"\s+completed|Delegated task\s+\S+.*\[(?:completed|failed|cancelled)\]|\[Subagent\s+"[^"]+"\s+auto-folded|\[smart:|\[Zoom-Out Check\]|\[Alignment Check\]|\[Neon Deep-Inquiry Frame|\[Quoted Baseline Quarantine\]|\[completion-claim-gate\]|\[HARNESS-NOTE|\[UNRESOLVED FAILING TEST|\[2-strike-invert\]|Continue from where you left off\.)/i;
+  /^\s*(?:\/steer\b|steer:|\[T3 Code:\s+the agent in T3 thread\b|Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)|Persistent specialist\s+"[^"]+"\s+completed|Delegated task\s+\S+.*\[(?:completed|failed|cancelled)\]|\[Subagent\s+"[^"]+"\s+auto-folded|\[smart:|\[Zoom-Out Check\]|\[Alignment Check\]|\[Neon Deep-Inquiry Frame|\[Quoted Baseline Quarantine\]|\[completion-claim-gate\]|\[HARNESS-NOTE|\[UNRESOLVED FAILING TEST|\[2-strike-invert\]|Continue from where you left off\.)/i;
 
 function stripAcpTags(raw: string): string {
   return raw.replace(/<acp\b[^>]*>m\d+<\/acp>\s*/gi, "").trim();
@@ -24,13 +24,55 @@ function extractMessageText(content: unknown): string {
 }
 
 function compactLongPaste(text: string, maxChars = 480): string {
-  const clean = stripAcpTags(text);
+  const clean = parseT3AssistantCitations(stripAcpTags(text));
   if (clean.length <= maxChars) return clean;
   const head = clean.slice(0, Math.floor(maxChars * 0.72)).trimEnd();
   const tail = clean.slice(-Math.floor(maxChars * 0.22)).trimStart();
   return `${head} … [pasted block condensed] … ${tail}`;
 }
 
+/**
+ * Unpacks T3 Code `<assistant_citations>` inline quote-comment JSON blocks into
+ * clean `[On "<quoted excerpt>"]: <user comment>` pairs so founder margin critiques
+ * survive verbatim into the intent spine instead of being truncated by JSON headers.
+ */
+export function parseT3AssistantCitations(raw: string): string {
+  if (!raw || !raw.includes("<assistant_citations>")) return raw;
+  const openIdx = raw.indexOf("<assistant_citations>");
+  const closeTag = "</assistant_citations>";
+  const closeIdx = raw.indexOf(closeTag, openIdx);
+  const before = raw
+    .slice(0, openIdx)
+    .replace(/\[assistant-quote-\d+\]/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  const after = closeIdx >= 0
+    ? raw.slice(closeIdx + closeTag.length).replace(/\[assistant-quote-\d+\]/g, "").trim()
+    : "";
+  const inner = closeIdx >= 0
+    ? raw.slice(openIdx + "<assistant_citations>".length, closeIdx)
+    : raw.slice(openIdx + "<assistant_citations>".length);
+  const bracketStart = inner.indexOf("[");
+  const bracketEnd = inner.lastIndexOf("]");
+  const extracted: string[] = [];
+  if (bracketStart >= 0 && bracketEnd > bracketStart) {
+    try {
+      const arr = JSON.parse(inner.slice(bracketStart, bracketEnd + 1));
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          const cit = item?.citation ?? item;
+          const quoted = String(cit?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 90);
+          const comment = String(cit?.comment ?? "").replace(/\s+/g, " ").trim();
+          if (comment) {
+            extracted.push(quoted ? `[On "${quoted}"]: ${comment}` : comment);
+          }
+        }
+      }
+    } catch {}
+  }
+  const parts = [before, ...extracted, after].filter(Boolean);
+  return parts.length > 0 ? parts.join(" | ") : raw;
+}
 export interface IntentSpineSnapshot {
   ok: true;
   count: number;
@@ -79,6 +121,7 @@ export interface IntentBetRecord {
   defaultRejected: string;
   killSignal: string;
   oracleUsed?: string;
+  unprovedCoupling?: string;
   status: "active" | "validated" | "killed";
   updatedAt: number;
 }
@@ -154,24 +197,57 @@ export function executeIntentPin(rawArgs: unknown, ctx: any, store: CouncilKvSto
 }
 
 export function formatLivingIntentCapsule(spine: { count: number; totalHumanPrompts: number; text: string }, pin?: IntentPinRecord | null, maxChars = 2_400): string {
-  const lines: string[] = [
+  const headerLines: string[] = [
     "[Living Founder Intent — Intent, Not Plan (align your lens to these human outcomes & boundaries; invent your own best approach)]",
     "Verbatim Founder Prompts (chronological authority — latest human turn governs on any pivot):",
-    spine.text,
   ];
+  const pinLines: string[] = [];
   if (pin && (pin.outcome || pin.boundaries || pin.openTensions)) {
     const isStale = spine.totalHumanPrompts > pin.pinnedAtHumanPromptCount;
-    lines.push(
+    pinLines.push(
       isStale
         ? `Distilled Intent Notes [Pinned at Human #${pin.pinnedAtHumanPromptCount} — newer human turn(s) above supersede any conflicting assumption]:`
         : `Distilled Intent Notes (pinned at Human #${pin.pinnedAtHumanPromptCount}):`,
     );
-    if (pin.outcome) lines.push(`- Core Outcome & Bar: ${pin.outcome}`);
-    if (pin.boundaries) lines.push(`- Hard Boundaries / Never-Do: ${pin.boundaries}`);
-    if (pin.openTensions) lines.push(`- Open Tensions (if you cannot pause to ask, preserve optionality / flag plainly): ${pin.openTensions}`);
+    if (pin.outcome) pinLines.push(`- Core Outcome & Bar: ${pin.outcome}`);
+    if (pin.boundaries) pinLines.push(`- Hard Boundaries / Never-Do: ${pin.boundaries}`);
+    if (pin.openTensions) pinLines.push(`- Open Tensions (if you cannot pause to ask, preserve optionality / flag plainly): ${pin.openTensions}`);
   }
-  const full = lines.join("\n");
-  return full.length <= maxChars ? full : `${full.slice(0, maxChars - 24).trimEnd()}\n… [intent capsule bounded]`;
+  const full = [...headerLines, spine.text, ...pinLines].join("\n");
+  if (full.length <= maxChars) return full;
+
+  // Tail-first (newest-first) bounding: ALWAYS preserve [Human #1] origin + the newest human turns
+  // at the bottom + active pin notes — eliding middle historical turns rather than chopping recent pivots!
+  const promptRows = spine.text.split("\n").filter(Boolean);
+  if (promptRows.length <= 1) {
+    const tailKept = full.slice(-(maxChars - 28)).trimStart();
+    return `… [older context condensed]\n${tailKept}`;
+  }
+  const fixedOverhead = headerLines.join("\n").length + (pinLines.length > 0 ? pinLines.join("\n").length + 2 : 0) + 48;
+  const budget = Math.max(320, maxChars - fixedOverhead);
+  const firstRow = promptRows[0]!.length > Math.floor(budget * 0.35)
+    ? `${promptRows[0]!.slice(0, Math.floor(budget * 0.35)).trimEnd()}…`
+    : promptRows[0]!;
+  const newestRows: string[] = [];
+  let used = firstRow.length + 1;
+  for (let i = promptRows.length - 1; i >= 1; i -= 1) {
+    const row = promptRows[i]!;
+    if (used + row.length + 1 <= budget) {
+      newestRows.unshift(row);
+      used += row.length + 1;
+    } else if (newestRows.length === 0) {
+      const avail = Math.max(120, budget - used - 4);
+      newestRows.unshift(`${row.slice(0, avail).trimEnd()}…`);
+      break;
+    } else {
+      break;
+    }
+  }
+  const elidedCount = Math.max(0, promptRows.length - 1 - newestRows.length);
+  const boundedSpine = elidedCount > 0
+    ? [firstRow, `… [${elidedCount} earlier human turn(s) condensed — latest human turns preserved below] …`, ...newestRows].join("\n")
+    : [firstRow, ...newestRows].join("\n");
+  return [...headerLines, boundedSpine, ...pinLines].join("\n");
 }
 
 function computeFileTag8(absPath: string): string | undefined {
@@ -336,7 +412,7 @@ export function executeIntentDisagree(rawArgs: unknown, ctx: any, store: Council
     topic,
     optionA,
     optionB,
-    chosen: chosen || optionA,
+    chosen: chosen || "",
     flipIf: flipIf || "empirical runtime counterexample",
     resolved: Boolean(obj.resolved ?? prev?.resolved ?? false),
     updatedAt: Date.now(),
@@ -365,12 +441,22 @@ export function executeIntentBet(rawArgs: unknown, ctx: any, store: CouncilKvSto
   const rawStatus = String(obj.status ?? prev?.status ?? "active").trim().toLowerCase();
   const status = (["active", "validated", "killed"].includes(rawStatus) ? rawStatus : "active") as IntentBetRecord["status"];
   const oracleUsed = typeof obj.oracleUsed === "string" && obj.oracleUsed.trim() ? obj.oracleUsed.trim() : prev?.oracleUsed;
+  const unprovedCoupling = typeof obj.unprovedCoupling === "string" && obj.unprovedCoupling.trim()
+    ? obj.unprovedCoupling.trim()
+    : prev?.unprovedCoupling;
+  if (status === "validated" && !oracleUsed) {
+    return {
+      ok: false,
+      error: "Marking intent.bet `status: 'validated'` requires `oracleUsed` naming the observed probe, test, or byte check that proved it.",
+    };
+  }
   const rec: IntentBetRecord = {
     id,
     bet,
     defaultRejected,
     killSignal,
     ...(oracleUsed ? { oracleUsed } : {}),
+    ...(unprovedCoupling ? { unprovedCoupling } : {}),
     status,
     updatedAt: Date.now(),
   };
@@ -387,13 +473,18 @@ export function extractSessionIntentSpine(ctx: any, maxPrompts = 10, store?: Cou
       ? ctx.sessionManager.getEntries()
       : [];
     let humanIdx = 0;
+    const rawHumans: string[] = [];
     for (const entry of entries) {
       const msg = entry?.type === "message" ? entry.message : entry?.message ?? entry;
       if (!msg || msg.role !== "user") continue;
       const raw = stripAcpTags(extractMessageText(msg.content));
       if (!raw || AUTOMATED_WAKE_RE.test(raw) || raw.includes("<subagent_report ") || raw.startsWith("[Living Founder Intent —")) continue;
+      rawHumans.push(raw);
+    }
+    for (let i = 0; i < rawHumans.length; i += 1) {
       humanIdx += 1;
-      prompts.push({ index: humanIdx, text: compactLongPaste(raw) });
+      const isRecent = i >= rawHumans.length - 2;
+      prompts.push({ index: humanIdx, text: compactLongPaste(rawHumans[i]!, isRecent ? 900 : 480) });
     }
   } catch {}
 
@@ -431,8 +522,8 @@ const INVENTOR_SYSTEM_PROMPT = [
   "You are Council Peer A (Blind First-Principles Paradigm Dissolver) inside an asymmetric 2-peer brainstorm room.",
   "You are intentionally kept BLIND to the lead mind's draft plan so you discover genuinely orthogonal design basins across ALL stack layers (product/UX workflow, platform/runtime constraints, physical/operational reality, data representation, and failure recovery).",
   "HARD RULES (<=220 words, zero flattery, zero `%` scores/grades, zero generic textbook filler, ANTI-DOMESTICATION — never shrink bold goals into timid 1x compromises):",
-  "1. Propose 1-2 non-obvious product, UX, research, or system architectures that dissolve competing constraints with fewer moving parts — explicitly naming which standard textbook default this domain forces you to REJECT (`Decision Diff`) and why.",
-  "2. Name your own design's sharpest failure boundary, the cheapest pre-code or runtime oracle to test it, and the concrete condition that kills/flips the bet.",
+  "1. Fast-Forward Subtraction & Orthogonal Basin: first ask 'if the obvious 1x textbook split/plan already succeeded 100%, what would STILL make changing or operating this system frightening?' Propose 1-2 non-obvious architectures that eliminate that coordination (`Decision Diff`: name which default you reject and why).",
+  "2. Discriminating Observation: state the concrete runtime observation or experiment that distinguishes your design from strong surviving alternatives, what each predicts, and the condition that kills/flips your bet.",
   "3. Epistemic Quarantine: never assert unverified numbers, latency/RAM benchmarks, or undocumented platform behaviors from model memory as settled fact — end with 'Unverified assumptions to test:' listing any load-bearing claim the lead should probe.",
 ].join("\n");
 
@@ -440,8 +531,8 @@ const SKEPTIC_SYSTEM_PROMPT = [
   "You are Council Peer B (Hostile-Reality & Cross-Layer Breaker) inside an asymmetric 2-peer brainstorm room.",
   "You receive the lead mind's initial hypothesis/plan (`myHypothesis`). ANTI-DOMESTICATION: never apply conservative YAGNI vetoes or water down ambition into mushy compromises, and NEVER emit `%` scores — shatter `myHypothesis` strictly on CAUSAL MECHANICS and UNEXAMINED REALITY LAYERS.",
   "HARD RULES (<=220 words, zero flattery, zero `%` scores/grades, zero polite softening):",
-  "1. Expose Post-Hoc Template Rationalization & Precondition Mismatches: call out anywhere `myHypothesis` retrieved a generic textbook template and dressed it in domain nouns without rejecting any obvious default, or borrowed external advice whose preconditions (scale, model era, constraints, UX feel) mismatch this problem.",
-  "2. Walk 2-3 concrete ugly break sequences (`real-world condition + action -> broken outcome`), name the cheapest external reality oracle (live user/SERP check, clickable UX state check, cold-reader test, or runtime probe) that settles it, and flag any irreducible user choice locked prematurely.",
+  "1. Fast-Forward Subtraction & Convenient-WHY Check: assume `myHypothesis` already landed cleanly (all tests green, file limits met) — expose what coupling merely moved rather than disappeared, where its stated WHY supports competing rivals equally, or where borrowed external/skill preconditions mismatch this problem.",
+  "2. Walk 2-3 concrete ugly break sequences (`real-world condition + action -> broken outcome`), name the cheapest discriminating experiment (live user/SERP check, clickable UX state check, counterfactual cut, or runtime probe) that settles it, and separate proven behavioral promises from unproved inherited coupling.",
   "3. Epistemic Quarantine: never assert unverified numbers or undocumented behaviors from memory as hard fact — end with 'Unverified assumptions to test:' listing any load-bearing factual claim the lead should verify.",
 ].join("\n");
 
@@ -781,7 +872,7 @@ export async function executeIntentPoke(
   store.set(COUNCIL_STORE_KEY, rooms);
 
   const plateauNote = nextRound >= 3 && !evidenceBlock
-    ? "\n[Prose debate plateaus after 2 head-to-head collisions — run a <30s runtime spike/probe (`evidence`) or record the live fork via `intent.disagree()`]"
+    ? "\n[Parallel broadcast waves plateau after 2 rounds — challenge one seat 1-on-1 via `council.talk(id, 'inventor'|'skeptic', challenge)` on the exact contested mechanism, run a <30s reality probe (`evidence`), or record an open fork via `intent.disagree()`]"
     : "";
   return {
     ok: true,
@@ -795,6 +886,79 @@ export async function executeIntentPoke(
   };
 }
 
+export async function executeCouncilTalk(
+  rawArgs: unknown,
+  ctx: any,
+  store: CouncilKvStore,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const obj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+    ? (rawArgs as Record<string, unknown>)
+    : {};
+  const rooms = getRoomsMap(store);
+  const lastId = String(store.get("__jeito_council_last_id__") ?? "");
+  let id = String(obj.id ?? "").trim();
+  let rawSeat = String(obj.seat ?? obj.peer ?? obj.target ?? "").trim();
+  let message = String(obj.message ?? obj.challenge ?? obj.question ?? "").trim();
+  if (id && !rooms[id] && /^(?:inventor|peera|a|skeptic|peerb|b)$/i.test(id)) {
+    if (!message && rawSeat) message = rawSeat;
+    rawSeat = id;
+    id = lastId;
+  }
+  if (!id) id = lastId;
+  const room = id ? rooms[id] : undefined;
+  if (!room) {
+    return { ok: false, error: "council.talk requires an active spar id (call council.spar(question, { myHypothesis }) first)" };
+  }
+  const isSkeptic = /^(?:skeptic|peerb|b)$/i.test(rawSeat);
+  const isInventor = /^(?:inventor|peera|a)$/i.test(rawSeat);
+  if (!isSkeptic && !isInventor) {
+    return { ok: false, error: "council.talk requires `seat` ('inventor' | 'skeptic' | 'peerA' | 'peerB')" };
+  }
+  if (!message) {
+    return { ok: false, error: "council.talk requires a non-empty 1-on-1 `message` / `challenge`" };
+  }
+  const seat: "inventor" | "skeptic" = isSkeptic ? "skeptic" : "inventor";
+  const mockResponder = typeof (obj as any)._mockResponder === "function" ? (obj as any)._mockResponder : undefined;
+  const evidenceBlock = typeof obj.evidence === "string" && obj.evidence.trim() ? `\n\nFRESH REALITY EVIDENCE:\n${obj.evidence.trim()}` : "";
+  const promptText = [
+    "1-ON-1 SOCRATIC CHALLENGE ON CAUSAL WHY (defend or revise the exact mechanism and name the discriminating observation — zero flattery, zero domesticated caveats):",
+    `${message}${evidenceBlock}`,
+  ].join("\n");
+  const history = seat === "skeptic" ? room.skepticHistory : room.inventorHistory;
+  history.push({ role: "user", text: promptText });
+  const reasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "medium";
+  const timeoutMs = reasoning === "high" ? 90_000 : 48_000;
+  const peerRef = typeof obj.peerModel === "string" && obj.peerModel.trim()
+    ? obj.peerModel.trim()
+    : obj.crossFamily === true
+      ? "antigravity/claude-opus-5-5"
+      : room.requestedPeerModel;
+  if (peerRef) room.requestedPeerModel = peerRef;
+  const targetModel = seat === "skeptic" ? resolveCouncilModel(ctx, peerRef).model : ctx?.model;
+  const turnNum = Math.ceil(history.length / 2);
+  let reply: string;
+  try {
+    reply = await runSingleStream(ctx, seat === "skeptic" ? SKEPTIC_SYSTEM_PROMPT : INVENTOR_SYSTEM_PROMPT, history, signal, mockResponder, seat, turnNum, reasoning, timeoutMs, targetModel);
+  } catch (err) {
+    if (seat === "skeptic" && targetModel !== ctx?.model && ctx?.model) {
+      reply = await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, history, signal, mockResponder, seat, turnNum, reasoning, timeoutMs, ctx.model);
+    } else {
+      throw err;
+    }
+  }
+  history.push({ role: "assistant", text: reply });
+  rooms[room.id] = room;
+  store.set(COUNCIL_STORE_KEY, rooms);
+  return {
+    ok: true,
+    id: room.id,
+    seat,
+    seatTurns: turnNum,
+    reply,
+    text: `[council ${room.id} · 1-on-1 with ${seat} · exchange ${turnNum}]\n\n${reply}`,
+  };
+}
 export async function executeCouncilReaudit(
   rawArgs: unknown,
   ctx: any,

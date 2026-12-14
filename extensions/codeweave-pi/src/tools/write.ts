@@ -36,7 +36,7 @@ export const writeParams = S.object({
       content: S.string("Complete file content."),
       overwrite: S.boolean("Optional: set true to replace an existing file; defaults to false (create-only)."),
     }, ["path", "content"]),
-    "Optional batch of sibling files to create/overwrite atomically in 1 turn (preflight checks every file before writing any). Omit path/content when using files[].",
+    "Optional batch of up to 120 sibling files to create/overwrite atomically in 1 turn (preflight checks every file before writing any). Omit path/content when using files[].",
   ),
   verify: S.string("Optional shell check (<=90s) run in cwd ONCE after all written files land."),
   lsp: S.boolean("Optional: when true, run LSP/compiler validation once on all landed files after writing."),
@@ -83,8 +83,8 @@ export function registerWriteTool(pi: ExtensionAPI): void {
           if (params.path !== undefined || params.content !== undefined || params.fromFrame !== undefined) {
             throw new ToolCallValidationError("write accepts either single-file (path + content) or multi-file (files[]), not both.", { received: { path: params.path, filesCount: params.files.length } });
           }
-          if (params.files.length > 24) {
-            throw new ToolCallValidationError(`write files accepts at most 24 files per batch (got ${params.files.length}).`, { received: params.files.length });
+          if (params.files.length > 120) {
+            throw new ToolCallValidationError(`write files accepts at most 120 files per batch (got ${params.files.length}).`, { received: params.files.length });
           }
           const seenCanon = new Set<string>();
           batchItems = [];

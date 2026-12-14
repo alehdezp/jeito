@@ -384,7 +384,7 @@ export function extractStandingPolicySummary(activeAppendPath: string, maxChars 
 }
 
 const AUTOMATED_NON_HUMAN_PROMPT_RE =
-  /^(?:Persistent specialist\s+"[^"]+"\s+completed|\[Subagent\s+"|Subagent status:|The subagent_report block below|<subagent_report\b|\[smart:|\[2-strike-invert\]|\[UNRESOLVED FAILING TEST|\[L2_FLAKY_UNRESOLVED)/i;
+  /^\s*(?:<acp\b[^>]*>m\d+<\/acp>\s*)?(?:\[T3 Code:\s+the agent in T3 thread\b|Delegated task\s+\S+.*\[(?:completed|failed|cancelled)\]|Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)|Persistent specialist\s+"[^"]+"\s+completed|\[Subagent\s+"|Subagent status:|The subagent_report block below|<subagent_report\b|\[smart:|\[2-strike-invert\]|\[UNRESOLVED FAILING TEST|\[L2_FLAKY_UNRESOLVED)/i;
 
 function stripTrailingHookBanners(rawPrompt: string): string {
   return rawPrompt

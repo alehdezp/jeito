@@ -114,20 +114,22 @@ export function partnerMarkerLine(customType: string): string {
 }
 
 export function isSteerOrAutomatedWakeText(text: string): boolean {
+  const stripped = String(text ?? "").replace(/^\s*<acp\b[^>]*>m\d+<\/acp>\s*/i, "");
   return (
-    /^\s*\/steer\b/i.test(text) ||
-    /^\s*steer:/i.test(text) ||
-    /^\s*Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)\b/.test(text) ||
-    /^\s*Persistent specialist\s+"[^"]+"\s+completed\b/.test(text) ||
-    /^\s*Delegated task\s+\S+.*\[(?:completed|failed|cancelled)\]/i.test(text) ||
-    /^\s*Continue from where you left off\.\s+The previous attempt was cut off by a stalled provider stream\b/.test(text) ||
-    text.includes("<subagent_report ") ||
-    text.trimStart().startsWith(COMPLETION_CLAIM_GATE_TAG) ||
-    text.trimStart().startsWith(LAB_UNPROMOTED_TAG) ||
-    text.trimStart().startsWith(PATCH_UNCOMMITTED_TAG) ||
-    text.trimStart().startsWith("[smart:") ||
-    text.trimStart().startsWith(SUBAGENT_VERIFY_MARKER) ||
-    text.trimStart().startsWith(HARNESS_NOTE_PREFIX)
+    /^\s*\/steer\b/i.test(stripped) ||
+    /^\s*steer:/i.test(stripped) ||
+    /^\s*\[T3 Code:\s+the agent in T3 thread\b/i.test(stripped) ||
+    /^\s*Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)\b/.test(stripped) ||
+    /^\s*Persistent specialist\s+"[^"]+"\s+completed\b/.test(stripped) ||
+    /^\s*Delegated task\s+\S+.*\[(?:completed|failed|cancelled)\]/i.test(stripped) ||
+    /^\s*Continue from where you left off\.\s+The previous attempt was cut off by a stalled provider stream\b/.test(stripped) ||
+    stripped.includes("<subagent_report ") ||
+    stripped.trimStart().startsWith(COMPLETION_CLAIM_GATE_TAG) ||
+    stripped.trimStart().startsWith(LAB_UNPROMOTED_TAG) ||
+    stripped.trimStart().startsWith(PATCH_UNCOMMITTED_TAG) ||
+    stripped.trimStart().startsWith("[smart:") ||
+    stripped.trimStart().startsWith(SUBAGENT_VERIFY_MARKER) ||
+    stripped.trimStart().startsWith(HARNESS_NOTE_PREFIX)
   );
 }
 
@@ -1015,20 +1017,62 @@ export default function promptRuntime(pi: ExtensionAPI) {
     if (!isChildSession && !emittedSubagentVerifyForTurn && isSubagentEvalOrResearchWakeText(prompt)) {
       emittedSubagentVerifyForTurn = true;
       let originMissionLine = "";
+      let latestHumanLine = "";
+      let replyHandleLine = "";
+      let byteDeltaLine = "";
       try {
+        const cleanHumanPrompt = (raw: string): string => {
+          const noAcp = raw.replace(/<acp\b[^>]*>m\d+<\/acp>\s*/gi, "").trim();
+          const openCit = noAcp.indexOf("<assistant_citations>");
+          if (openCit < 0) return noAcp.replace(/\s+/g, " ").trim();
+          const before = noAcp.slice(0, openCit).replace(/\[assistant-quote-\d+\]/g, "").replace(/\s+/g, " ").trim();
+          const inner = noAcp.slice(openCit + "<assistant_citations>".length);
+          const bs = inner.indexOf("[");
+          const be = inner.lastIndexOf("]");
+          const comments: string[] = [];
+          if (bs >= 0 && be > bs) {
+            try {
+              const arr = JSON.parse(inner.slice(bs, be + 1));
+              if (Array.isArray(arr)) {
+                for (const it of arr) {
+                  const c = String((it?.citation ?? it)?.comment ?? "").replace(/\s+/g, " ").trim();
+                  if (c) comments.push(c);
+                }
+              }
+            } catch {}
+          }
+          return [before, ...comments].filter(Boolean).join(" | ");
+        };
         const bEntries = branchEntries(ctx);
+        const humanPrompts: string[] = [];
         for (const e of bEntries) {
           if (e?.type === "message" && e.message?.role === "user") {
             const mc = e.message.content;
             const rawU = (typeof mc === "string" ? mc : Array.isArray(mc) ? mc.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n") : "").trim();
             if (rawU && !isSteerOrAutomatedWakeText(rawU) && !rawU.includes("<subagent_report ")) {
-              originMissionLine = `\nWhole-Session Mission (Human #1): ${rawU.replace(/\s+/g, " ").slice(0, 240)}`;
-              break;
+              const cleaned = cleanHumanPrompt(rawU);
+              if (cleaned) humanPrompts.push(cleaned);
             }
           }
         }
+        if (humanPrompts.length > 0) {
+          originMissionLine = `\nWhole-Session Mission (Human #1): ${humanPrompts[0]!.slice(0, 240)}`;
+          if (humanPrompts.length > 1) {
+            latestHumanLine = `\nLatest Human Pivot (Human #${humanPrompts.length}): ${humanPrompts[humanPrompts.length - 1]!.slice(0, 280)}`;
+          }
+        }
+        const t3Match = /in child thread\s+(thread:[^\s[\]]+)\s+\[completed\]/i.exec(prompt);
+        if (t3Match?.[1]) {
+          replyHandleLine = `\n1-on-1 WHY Handle: if this report asserts WHAT changed without proving which coordination disappeared or why strong rivals lost, challenge THIS mind 1-on-1 via t3_thread_send({ threadId: "${t3Match[1]}", message: "..." }) (use fresh delegate_task only for blind zero-context verification).`;
+        }
+        if (ctx?.cwd) {
+          const shortStat = execFileSync("git", ["diff", "--shortstat", "HEAD"], { cwd: ctx.cwd, encoding: "utf8", timeout: 400, stdio: ["ignore", "pipe", "ignore"] }).trim();
+          if (shortStat) {
+            byteDeltaLine = `\nWorkspace Byte Delta: ${shortStat}`;
+          }
+        }
       } catch {}
-      parts.push(`${SUBAGENT_VERIFY_REMINDER}${originMissionLine}`);
+      parts.push(`${SUBAGENT_VERIFY_REMINDER}${originMissionLine}${latestHumanLine}${byteDeltaLine}${replyHandleLine}`);
       pi.appendEntry(SUBAGENT_VERIFY_ENTRY_TYPE, { at: Date.now(), via: "subagent_wake" });
     }
 

@@ -20,6 +20,7 @@ import { evaluateProbe, loadSavedProbes, normalizeProbeCallArgs, removeContinuou
 import { handleS1LocalFallbackOp } from "./codemode-s1-fallback.ts";
 import {
   executeCouncilReaudit,
+  executeCouncilTalk,
   executeIntentBet,
   executeIntentDisagree,
   executeIntentPin,
@@ -3802,6 +3803,9 @@ export function registerShellBridgeOps(options: {
   }
   if (!bridge.has("intent.collide")) {
     bridge.set("intent.collide", async (args, ctx, signal) => executeIntentPoke(args, ctx, kvFor(ctx), signal));
+  }
+  if (!bridge.has("intent.talk")) {
+    bridge.set("intent.talk", async (args, ctx, signal) => executeCouncilTalk(args, ctx, kvFor(ctx), signal));
   }
   if (!bridge.has("intent.reaudit")) {
     bridge.set("intent.reaudit", async (args, ctx, signal) =>

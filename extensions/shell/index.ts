@@ -1333,9 +1333,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
                       "",
                       "[Helper Honesty Contract — Do NOT silently prune bold options to look neat]",
                       "End your report with `### Honest Counter-Check` (3 concise bullets):",
-                      "1. **Boldest alternative considered / almost cut:** what it was and the specific mechanic that held it back.",
-                      "2. **Unverified assumption:** what you did NOT verify in real bytes or runtime.",
-                      "3. **Break-case that flips this call:** the concrete condition where your recommended path fails.",
+                      "1. **Boldest high-ceiling bet & obstacle solved:** the deepest simplification/design you committed to and how you solved its hardest v0.1 obstacle (never bury a 20x design behind a fixable plumbing excuse; if an assigned fence forces pass-through coupling, surface that tension 1-on-1 before bulk generation).",
+                      "2. **Proven promises vs. unproved coupling:** what you verified in real bytes/runtime vs. inherited assumptions still unproven.",
+                      "3. **Break-case / discriminating observation:** the concrete condition or runtime observation that would flip this call.",
                     ].join("\n");
                 targetObj[field] = `${spine.capsule}${honestyContract}\n\n${targetObj[field]}`;
               }
