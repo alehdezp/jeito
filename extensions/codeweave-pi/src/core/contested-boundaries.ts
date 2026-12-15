@@ -1,26 +1,29 @@
-// Polyglot Contested-Boundary Physics (`refs` monolith ownership islands & `diff({ view: "seams" })`).
-// Exposes factual structural tensions — zero fail-closed edit jails, zero React-only lock-in:
-//   1. Intra-monolith state & lifetime islands (connected state <-> handler clusters, bridge bindings, unshared leaves).
-//   2. Tramp-data / pass-through forwarding paired with upstream parent/caller consumer counterevidence.
-//   3. Post-suspension (`.await` / `await`) unguarded shared-state or network write sinks (TS/JS, Python, Rust).
-//   4. Competing state-machine / timer authority & cross-feature barrel import-cone expansion.
+/**
+ * Polyglot Contested-Boundary & Ownership Physics (TypeScript/React, Python, Rust, Go).
+ *
+ * Pure structural / causal measurements — zero nanny refusal gates, zero call-count targets,
+ * and zero lines emitted on small or clean files:
+ *  1. Intra-monolith state & lifetime ownership islands (`>=220L` TS/TSX modules)
+ *  2. Pass-through tramp-data parameter forwarding paired with upstream caller consumer counterevidence
+ *  3. Post-suspension (`await` / `.await`) unguarded shared-state / network writes
+ *  4. Competing local state/timer authority alongside store/sync imports (on newly introduced/expanded state machines)
+ *  5. Cross-feature `export *` barrel cone warnings
+ */
 
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, extname, resolve } from "node:path";
 import type * as TypeScriptModule from "typescript";
-
-import { isTestLikePath, JS_TS_EXTS } from "./edges-footer.ts";
+import { isTestLikePath } from "./edges-footer.ts";
 import { stripCommentsPreserveLines } from "./state-map.ts";
 import { normalizeToLF, splitLogicalLines, stripBom } from "./text-normalize.ts";
 
-const requireTs = createRequire(import.meta.url);
 let cachedTs: typeof TypeScriptModule | null | undefined;
-
 function loadTs(): typeof TypeScriptModule | null {
   if (cachedTs !== undefined) return cachedTs;
   try {
-    cachedTs = requireTs("typescript") as typeof TypeScriptModule;
+    const req = createRequire(import.meta.url);
+    cachedTs = req("typescript") as typeof TypeScriptModule;
   } catch {
     cachedTs = null;
   }
@@ -30,13 +33,13 @@ function loadTs(): typeof TypeScriptModule | null {
 export interface OwnershipStateSlot {
   name: string;
   setter?: string;
-  kind: "state" | "ref" | "query" | "context" | "store" | "field";
+  kind: "state" | "ref" | "reducer" | "memo";
   line: number;
 }
 
 export interface OwnershipConsumerUnit {
   name: string;
-  kind: "effect" | "callback" | "memo" | "function" | "method";
+  kind: "effect" | "callback" | "handler" | "jsx";
   startLine: number;
   endLine: number;
   reads: string[];
@@ -71,10 +74,10 @@ export interface TrampDataFinding {
   symbol: string;
   line: number;
   totalParams: number;
-  hookBagParams: number;
   forwardedUntouched: string[];
   interpretedLocally: string[];
   forwardingRatio: number;
+  hookBagParams: number;
   upstreamCounterevidence: string[];
 }
 
@@ -84,18 +87,19 @@ export interface PostAwaitSinkFinding {
   awaitLine: number;
   sinkLine: number;
   sinkPreview: string;
-  language: "ts" | "py" | "rs";
+  language: "ts" | "py" | "rs" | "go";
 }
 
 export interface CompetingAuthorityFinding {
   path: string;
-  line: number;
   stateSlots: number;
   hasManualAbortOrGen: boolean;
   importedStoreOrSync: string[];
 }
 
 export interface ContestedBoundariesDiffReport {
+  examinedFiles: number;
+  totalCandidateFiles: number;
   trampData: TrampDataFinding[];
   postAwaitSinks: PostAwaitSinkFinding[];
   competingAuthority: CompetingAuthorityFinding[];
@@ -105,211 +109,519 @@ export interface ContestedBoundariesDiffReport {
 const LIFETIME_HANDLE_RE =
   /\b(?:setTimeout|setInterval|requestAnimationFrame|AbortController|addEventListener|IntersectionObserver|ResizeObserver|BroadcastChannel|WebSocket)\b/;
 
-const EPOCH_OR_CANCEL_GUARD_RE =
-  /\b(?:aborted|signal\.aborted|isCancelled|isCanceled|cancelled|canceled|disposed|unmounted|isMounted|mountedRef|epoch|generation|gen\b|reqId|requestId|activeAccount|accountId|tripId|sessionId|stale)\b/i;
+// Cancellation/mount boolean flags (valid as standalone boolean/negation checks, including camelCase & snake_case compounds)
+const CANCEL_OR_MOUNT_FLAG_RE =
+  /(?:^|\b|_)(?:aborted|cancelled|canceled|disposed|unmounted|mounted|mountedRef|active|stale|isCurrent|stillOpen)(?:$|\b|_)|(?:Aborted|Cancelled|Canceled|Disposed|Unmounted|Mounted|Stale|Current)\b/i;
+
+// Epoch/generation/identity tokens (valid as guards ONLY inside `===` / `!==` / `==` / `!=` comparisons, never bare `if (tripId)` truthiness!)
+const EPOCH_OR_IDENTITY_CMP_TOKEN_RE =
+  /(?:^|\b|_)(?:epoch|generation|gen|attempt|seq|version|reqId|requestId|req_id|request_id|accountId|account_id|activeAccount|tripId|trip_id|sessionId|session_id|orgId|org_id|workspaceId|workspace_id)(?:$|\b|_)|(?:Epoch|Generation|Attempt|ReqId|RequestId|AccountId|TripId|SessionId|OrgId|WorkspaceId)\b/;
 
 const TS_POST_AWAIT_SINK_RE =
-  /\b(?:set[A-Z][A-Za-z0-9_]*\s*\(|store\.(?:set|setState|dispatch)|dispatch\s*\(|queryClient\.(?:setQueryData|invalidateQueries)|localStorage\.(?:setItem|removeItem|clear)|sessionStorage\.(?:setItem|removeItem|clear)|fetch\s*\(|apiClient\.[A-Za-z0-9_]+\s*\(|axios\.[A-Za-z0-9_]+\s*\(|(?:\w+Store|\w+Cache)\.(?:set|delete|clear|update)\s*\()/;
+  /(?:(?<!\.)\bset[A-Z][A-Za-z0-9_]*\s*\(|\b(?:store\.(?:set|setState|dispatch)|dispatch\s*\(|queryClient\.(?:setQueryData|invalidateQueries)|localStorage\.(?:setItem|removeItem|clear)|sessionStorage\.(?:setItem|removeItem|clear)|fetch\s*\(|apiClient\.[A-Za-z0-9_]+\s*\(|axios\.[A-Za-z0-9_]+\s*\())/;
+
+const LOCAL_UI_FLAG_CLEANUP_RE =
+  /^\s*(?:void\s+)?set(?:Pending[A-Za-z0-9_]*|Busy|Loading|Submitting|Saving)\s*\(\s*(?:false|null)\s*\)\s*;?\s*$/;
 
 const PY_POST_AWAIT_SINK_RE =
-  /\b(?:self\.[A-Za-z_][A-Za-z0-9_]*\s*=|(?:\w+_store|\w+_cache|\w+_state)\s*(?:\[[^\]]+\]\s*=|\.(?:update|pop|clear|set)\s*\()|(?:client|session|httpx)\.(?:post|put|patch|delete)\s*\()/;
+  /\b(?:self\.[A-Za-z_][A-Za-z0-9_]*\s*(?<![=!<>])=(?!=)|session\.(?:add|execute|commit|delete)\s*\(|cache\.(?:set|delete)\s*\(|redis\.(?:set|del|hset)\s*\(|[A-Za-z_][A-Za-z0-9_]*\[[^\]]+\]\s*(?<![=!<>])=(?!=))/;
 
-const RS_POST_AWAIT_SINK_RE =
-  /(?:\.(?:lock|write)\s*\(\s*\)|(?:\w+_store|\w+_state|\w+_map)\.(?:insert|remove|clear)\s*\(|\.(?:send|post|put|delete)\s*\()/;
+const RS_SHARED_MUTATION_SINK_RE =
+  /(?:\*[A-Za-z_][A-Za-z0-9_.()?]*\.(?:lock|write)\s*\([^)]*\)[A-Za-z0-9_.()?]*\s*(?<![=!<>])=(?!=)|\blet\s+mut\s+[A-Za-z_]\w*\s*=\s*[A-Za-z_]\w*\.(?:lock|write)\s*\(|\.(?:lock|write)\s*\([^)]*\)[A-Za-z0-9_.()?]*\.(?:insert|remove|clear|push|extend|retain)\s*\(|\.(?:insert|remove|execute)\s*\(|\bclient\.(?:post|put|patch|delete)\s*\()/;
 
-function extractIdentifiers(code: string): Set<string> {
-  const out = new Set<string>();
-  for (const m of code.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\b/g)) {
-    out.add(m[1]!);
+const JS_TS_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cts", ".mts"]);
+
+const BUILTIN_NON_FORWARDING_CALLEES = new Set([
+  "Number", "String", "Boolean", "BigInt", "Symbol", "Object", "Array", "Date", "RegExp", "Error", "TypeError", "RangeError",
+  "Map", "Set", "WeakMap", "WeakSet", "Promise", "URL", "URLSearchParams", "Headers", "Request", "Response", "Buffer",
+  "parseInt", "parseFloat", "isNaN", "isFinite", "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent",
+  "structuredClone", "atob", "btoa",
+]);
+const BUILTIN_NON_FORWARDING_NAMESPACES = new Set([
+  "Math", "Number", "String", "Object", "Array", "JSON", "Date", "Promise", "Reflect", "Intl", "Buffer", "console",
+]);
+
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isTrueTextLifecycleGuard(exprText: string): boolean {
+  if (CANCEL_OR_MOUNT_FLAG_RE.test(exprText)) return true;
+  if (/(?:!==?|===?)/.test(exprText) && EPOCH_OR_IDENTITY_CMP_TOKEN_RE.test(exprText)) return true;
+  return false;
+}
+
+function stripRustCommentsAndStringsPreserveLines(raw: string): string {
+  let out = "";
+  let i = 0;
+  let inLineComment = false;
+  let blockCommentDepth = 0;
+  let inString = false;
+  let inChar = false;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    const nxt = raw[i + 1] ?? "";
+    if (ch === "\n") {
+      inLineComment = false;
+      inChar = false;
+      out += "\n";
+      i++;
+      continue;
+    }
+    if (inLineComment) {
+      out += " ";
+      i++;
+      continue;
+    }
+    if (blockCommentDepth > 0) {
+      if (ch === "/" && nxt === "*") {
+        blockCommentDepth++;
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      if (ch === "*" && nxt === "/") {
+        blockCommentDepth--;
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      out += " ";
+      i++;
+      continue;
+    }
+    if (inString) {
+      if (ch === "\\") {
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      if (ch === "\"") inString = false;
+      out += " ";
+      i++;
+      continue;
+    }
+    if (inChar) {
+      if (ch === "\\") {
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      if (ch === "'") inChar = false;
+      out += " ";
+      i++;
+      continue;
+    }
+    if (ch === "/" && nxt === "/") {
+      inLineComment = true;
+      out += "  ";
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && nxt === "*") {
+      blockCommentDepth = 1;
+      out += "  ";
+      i += 2;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      out += " ";
+      i++;
+      continue;
+    }
+    if (ch === "'" && (nxt === "\\" || (raw[i + 2] === "'"))) {
+      inChar = true;
+      out += " ";
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
   }
   return out;
 }
 
 /**
  * Detect post-suspension (`await` / `.await`) writes or secondary network dispatches
- * lacking an intervening cancellation, identity, or epoch guard after resumption.
+ * lacking an intervening cancellation / AbortSignal / epoch / session check.
  */
 export function detectPostAwaitUnguardedSinks(
   relPath: string,
   rawText: string,
   addedRanges?: ReadonlyArray<{ start: number; end: number }>,
 ): PostAwaitSinkFinding[] {
-  if (isTestLikePath(relPath)) return [];
   const ext = extname(relPath).toLowerCase();
-  const isJsTs = JS_TS_EXTS.has(ext);
+  const isTs = JS_TS_EXTS.has(ext);
   const isPy = ext === ".py";
   const isRs = ext === ".rs";
-  if (!isJsTs && !isPy && !isRs) return [];
+  if (!isTs && !isPy && !isRs) return [];
 
   const norm = normalizeToLF(stripBom(rawText).text);
-  const clean = stripCommentsPreserveLines(norm, ext);
-  const lines = splitLogicalLines(clean).lines;
-  const rawLines = splitLogicalLines(norm).lines;
+  const lines = splitLogicalLines(norm).lines;
   const inAdded = (ln: number): boolean => {
     if (!addedRanges || addedRanges.length === 0) return true;
-    return addedRanges.some((r) => ln >= r.start - 2 && ln <= r.end + 2);
+    return addedRanges.some((r) => ln >= r.start - 1 && ln <= r.end + 1);
   };
 
   const findings: PostAwaitSinkFinding[] = [];
 
-  if (isJsTs) {
+  if (isTs) {
     const ts = loadTs();
-    if (ts) {
-      const kind = ext.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-      const sf = ts.createSourceFile(relPath, norm, ts.ScriptTarget.Latest, true, kind);
-      const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+    if (!ts) return findings;
+    const kind = ext.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    const sf = ts.createSourceFile(relPath, norm, ts.ScriptTarget.Latest, true, kind);
+    const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
 
-      const visit = (node: TypeScriptModule.Node, currentFnName?: string) => {
-        const isFn =
-          ts.isFunctionDeclaration(node)
-          || ts.isMethodDeclaration(node)
-          || ts.isArrowFunction(node)
-          || ts.isFunctionExpression(node);
-        let fnName = currentFnName;
-        if (isFn) {
-          if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name) {
-            fnName = node.name.getText(sf);
-          } else if (node.parent && ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) {
-            fnName = node.parent.name.text;
-          } else if (node.parent && ts.isPropertyAssignment(node.parent)) {
-            fnName = node.parent.name.getText(sf);
-          } else {
-            fnName = currentFnName || "<async>";
+    const isNestedFunctionBoundary = (n: TypeScriptModule.Node): boolean =>
+      ts.isFunctionDeclaration(n)
+      || ts.isFunctionExpression(n)
+      || ts.isArrowFunction(n)
+      || ts.isMethodDeclaration(n);
+
+    const isTrueLifecycleGuardAst = (expr: TypeScriptModule.Expression): boolean => {
+      const checkNode = (e: TypeScriptModule.Node): boolean => {
+        if (ts.isParenthesizedExpression(e)) return checkNode(e.expression);
+        if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+          return checkNode(e.operand);
+        }
+        if (ts.isBinaryExpression(e)) {
+          const op = e.operatorToken.kind;
+          if (
+            op === ts.SyntaxKind.AmpersandAmpersandToken
+            || op === ts.SyntaxKind.BarBarToken
+          ) {
+            return checkNode(e.left) || checkNode(e.right);
           }
-          const isAsync = Boolean(node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
-          if (isAsync && node.body && ts.isBlock(node.body)) {
-            let firstAwaitLn = -1;
-            let guardSeenAfterAwait = false;
-            let reportedForFn = false;
-            const isNestedFunction = (n: TypeScriptModule.Node): boolean =>
-              n !== node
-              && (
-                ts.isFunctionDeclaration(n)
-                || ts.isMethodDeclaration(n)
-                || ts.isArrowFunction(n)
-                || ts.isFunctionExpression(n)
-              );
-            const recordSinkAtLine = (ln: number) => {
-              if (reportedForFn || firstAwaitLn < 0 || guardSeenAfterAwait || !inAdded(ln)) return;
-              findings.push({
-                path: relPath,
-                symbol: fnName || "<async>",
-                awaitLine: firstAwaitLn,
-                sinkLine: ln,
-                sinkPreview: (rawLines[ln - 1] ?? lines[ln - 1] ?? "").trim().slice(0, 110),
-                language: "ts",
-              });
-              reportedForFn = true;
-            };
-            const scanOwnAsyncAst = (n: TypeScriptModule.Node): void => {
-              if (reportedForFn || isNestedFunction(n)) return;
-              if (ts.isTryStatement(n)) {
-                scanOwnAsyncAst(n.tryBlock);
-                if (n.catchClause) scanOwnAsyncAst(n.catchClause);
-                if (n.finallyBlock) {
-                  guardSeenAfterAwait = false;
-                  scanOwnAsyncAst(n.finallyBlock);
-                }
-                return;
-              }
-              if (ts.isIfStatement(n) && firstAwaitLn > 0) {
-                const condText = n.expression.getText(sf);
-                const thenText = n.thenStatement.getText(sf);
-                if (
-                  EPOCH_OR_CANCEL_GUARD_RE.test(condText)
-                  && /\b(?:return|throw|break|continue)\b/.test(thenText)
-                ) {
-                  guardSeenAfterAwait = true;
-                  return;
-                }
-              }
-              if (ts.isAwaitExpression(n)) {
-                // Evaluate awaited expression first so a second `await fetch('/b')` is caught as a post-await sink!
-                scanOwnAsyncAst(n.expression);
-                if (reportedForFn) return;
-                const awaitLn = lineOf(n.getStart(sf));
-                if (firstAwaitLn < 0) firstAwaitLn = awaitLn;
-                guardSeenAfterAwait = false;
-                return;
-              }
-              if (ts.isCallExpression(n) && firstAwaitLn > 0 && !guardSeenAfterAwait) {
-                const calleeProbe = `${n.expression.getText(sf)}(`;
-                if (TS_POST_AWAIT_SINK_RE.test(calleeProbe)) {
-                  recordSinkAtLine(lineOf(n.getStart(sf)));
-                  if (reportedForFn) return;
-                }
-              }
-              ts.forEachChild(n, scanOwnAsyncAst);
-            };
-            scanOwnAsyncAst(node.body);
+          if (
+            op === ts.SyntaxKind.EqualsEqualsEqualsToken
+            || op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+            || op === ts.SyntaxKind.EqualsEqualsToken
+            || op === ts.SyntaxKind.ExclamationEqualsToken
+          ) {
+            const txt = e.getText(sf);
+            return EPOCH_OR_IDENTITY_CMP_TOKEN_RE.test(txt) || CANCEL_OR_MOUNT_FLAG_RE.test(txt);
           }
         }
-        ts.forEachChild(node, (child) => visit(child, fnName));
+        if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) || ts.isCallExpression(e)) {
+          return CANCEL_OR_MOUNT_FLAG_RE.test(e.getText(sf));
+        }
+        return false;
       };
-      visit(sf);
-      return findings.slice(0, 6);
-    }
+      return checkNode(expr);
+    };
+
+    const statementDefinitelyExits = (stmt: TypeScriptModule.Statement): boolean => {
+      if (
+        ts.isReturnStatement(stmt)
+        || ts.isThrowStatement(stmt)
+        || ts.isBreakStatement(stmt)
+        || ts.isContinueStatement(stmt)
+      ) {
+        return true;
+      }
+      if (ts.isBlock(stmt) && stmt.statements.length > 0) {
+        return stmt.statements.some((s) => statementDefinitelyExits(s));
+      }
+      return false;
+    };
+
+    const visit = (node: TypeScriptModule.Node) => {
+      const isFn =
+        (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node))
+        && Boolean(node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+      if (isFn && node.body) {
+        const fnName =
+          (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name
+            ? node.name.getText(sf)
+            : ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
+              ? node.parent.name.text
+              : ts.isBinaryExpression(node.parent)
+                ? node.parent.left.getText(sf)
+                : "anonymous_async";
+
+        let firstAwaitLn = -1;
+        let guardSeenAfterAwait = false;
+        let inPositiveGuardDepth = 0;
+        let inFinallyDepth = 0;
+        const reportedSinkLines = new Set<number>();
+
+        const recordSinkIfUnguarded = (sinkNode: TypeScriptModule.Node) => {
+          if (firstAwaitLn <= 0 || guardSeenAfterAwait || inPositiveGuardDepth > 0) return;
+          const sinkText = sinkNode.getText(sf);
+          if (!TS_POST_AWAIT_SINK_RE.test(sinkText)) return;
+          const sinkLn = lineOf(sinkNode.getStart(sf));
+          const preview = (lines[sinkLn - 1] ?? sinkText).trim();
+          if (inFinallyDepth > 0 && LOCAL_UI_FLAG_CLEANUP_RE.test(preview)) return;
+          if (LOCAL_UI_FLAG_CLEANUP_RE.test(preview)) return;
+          if (!reportedSinkLines.has(sinkLn) && inAdded(sinkLn)) {
+            reportedSinkLines.add(sinkLn);
+            findings.push({
+              path: relPath,
+              symbol: fnName,
+              awaitLine: firstAwaitLn,
+              sinkLine: sinkLn,
+              sinkPreview: preview.slice(0, 120),
+              language: "ts",
+            });
+          }
+        };
+
+        const scanOwnAsyncAst = (n: TypeScriptModule.Node): void => {
+          if (n !== node.body && isNestedFunctionBoundary(n)) {
+            return;
+          }
+          if (ts.isTryStatement(n)) {
+            scanOwnAsyncAst(n.tryBlock);
+            if (n.catchClause) {
+              guardSeenAfterAwait = false;
+              scanOwnAsyncAst(n.catchClause.block);
+            }
+            if (n.finallyBlock) {
+              guardSeenAfterAwait = false;
+              inFinallyDepth++;
+              try {
+                scanOwnAsyncAst(n.finallyBlock);
+              } finally {
+                inFinallyDepth--;
+              }
+            }
+            return;
+          }
+          if (ts.isForOfStatement(n) && Boolean(n.awaitModifier)) {
+            scanOwnAsyncAst(n.expression);
+            const headerLn = lineOf(n.getStart(sf));
+            if (firstAwaitLn < 0) firstAwaitLn = headerLn;
+            guardSeenAfterAwait = false;
+            scanOwnAsyncAst(n.statement);
+            guardSeenAfterAwait = false;
+            return;
+          }
+          if (ts.isIfStatement(n)) {
+            scanOwnAsyncAst(n.expression);
+            const savedAwait = firstAwaitLn;
+            const savedGuard = guardSeenAfterAwait;
+            const condIsGuard = isTrueLifecycleGuardAst(n.expression);
+            const thenExits = statementDefinitelyExits(n.thenStatement);
+
+            if (condIsGuard && !thenExits) inPositiveGuardDepth++;
+            try {
+              scanOwnAsyncAst(n.thenStatement);
+            } finally {
+              if (condIsGuard && !thenExits) inPositiveGuardDepth--;
+            }
+            const afterThenAwait = firstAwaitLn;
+            const afterThenGuard = guardSeenAfterAwait;
+
+            if (n.elseStatement) {
+              firstAwaitLn = savedAwait;
+              guardSeenAfterAwait = savedGuard || (condIsGuard && thenExits);
+              scanOwnAsyncAst(n.elseStatement);
+              const afterElseAwait = firstAwaitLn;
+              const afterElseGuard = guardSeenAfterAwait;
+              if (thenExits) {
+                firstAwaitLn = afterElseAwait;
+                guardSeenAfterAwait = afterElseGuard;
+              } else {
+                firstAwaitLn = afterThenAwait > 0 ? afterThenAwait : afterElseAwait;
+                guardSeenAfterAwait = afterThenGuard && afterElseGuard;
+              }
+            } else if (thenExits) {
+              firstAwaitLn = savedAwait;
+              guardSeenAfterAwait = savedGuard || condIsGuard;
+            } else {
+              firstAwaitLn = afterThenAwait;
+              guardSeenAfterAwait = savedGuard;
+            }
+            return;
+          }
+          if (ts.isAwaitExpression(n)) {
+            scanOwnAsyncAst(n.expression);
+            const ln = lineOf(n.getStart(sf));
+            if (firstAwaitLn > 0 && !guardSeenAfterAwait && inPositiveGuardDepth === 0) {
+              recordSinkIfUnguarded(n.expression);
+            }
+            if (firstAwaitLn < 0) firstAwaitLn = ln;
+            guardSeenAfterAwait = false;
+            return;
+          }
+          if (ts.isCallExpression(n)) {
+            // Visit callee and arguments FIRST so `setProfile(await api.get())` marks `await` before checking `setProfile`!
+            scanOwnAsyncAst(n.expression);
+            for (const arg of n.arguments) {
+              scanOwnAsyncAst(arg);
+            }
+            recordSinkIfUnguarded(n);
+            return;
+          }
+          ts.forEachChild(n, scanOwnAsyncAst);
+        };
+        scanOwnAsyncAst(node.body);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return findings;
   }
 
-  // Python (`async def`) and Rust (`async fn`) line-scoped block scan
-  const fnStartRe = isPy
+  // Python & Rust line/indent/brace-scoped async scanner
+  const stripped = isRs
+    ? stripRustCommentsAndStringsPreserveLines(norm)
+    : stripCommentsPreserveLines(norm, "python");
+  const cleanLines = splitLogicalLines(stripped).lines;
+  const fnHeaderRe = isPy
     ? /^(\s*)async\s+def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/
-    : /^\s*(?:pub(?:\([^)]*\))?\s+)?async\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)/;
-  const sinkRe = isPy ? PY_POST_AWAIT_SINK_RE : RS_POST_AWAIT_SINK_RE;
+    : /^\s*(?:pub(?:\([^)]*\))?\s+)?async\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
   const awaitRe = isPy ? /\bawait\s+/ : /\.await\b/;
 
-  for (let i = 0; i < lines.length; i++) {
-    const m = fnStartRe.exec(lines[i]!);
-    if (!m) continue;
-    const indentLen = isPy ? (m[1]?.length ?? 0) : 0;
-    const fnName = (isPy ? m[2] : m[1]) ?? "<async>";
-    let braceDepth = 0;
-    let opened = false;
-    let firstAwaitLn = -1;
-    let guardAfterAwait = false;
-    for (let j = i; j < Math.min(lines.length, i + 220); j++) {
-      const l = lines[j]!;
-      const ln = j + 1;
-      if (isPy) {
-        if (j > i && l.trim().length > 0) {
-          const curIndent = /^(\s*)/.exec(l)?.[1]?.length ?? 0;
-          if (curIndent <= indentLen) break;
-        }
-      } else {
-        for (const ch of l) {
-          if (ch === "{") { braceDepth++; opened = true; }
-          else if (ch === "}") braceDepth--;
-        }
+  let inAsyncFn = false;
+  let fnName = "";
+  let pyIndent = 0;
+  let pyPendingGuardIndent = -1;
+  let pyPositiveGuardIndent = -1;
+  let braceDepth = 0;
+  let firstAwaitLn = -1;
+  let guardAfterAwait = false;
+  let localRustMutexNames = new Set<string>();
+
+  for (let i = 0; i < cleanLines.length; i++) {
+    const l = cleanLines[i]!;
+    const ln = i + 1;
+    const hm = fnHeaderRe.exec(l);
+    if (hm) {
+      inAsyncFn = true;
+      fnName = isPy ? hm[2]! : hm[1]!;
+      pyIndent = isPy ? hm[1]!.length : 0;
+      pyPendingGuardIndent = -1;
+      pyPositiveGuardIndent = -1;
+      braceDepth = 0;
+      firstAwaitLn = -1;
+      guardAfterAwait = false;
+      localRustMutexNames = new Set<string>();
+    }
+    if (!inAsyncFn) continue;
+
+    if (isPy) {
+      const trimmed = l.trim();
+      if (!trimmed) continue;
+      const curIndent = l.length - l.trimStart().length;
+      if (ln > 1 && !hm && curIndent <= pyIndent) {
+        inAsyncFn = false;
+        continue;
       }
-      if (awaitRe.test(l) && firstAwaitLn < 0) {
-        firstAwaitLn = ln;
-        guardAfterAwait = false;
-      } else if (firstAwaitLn > 0) {
-        if (/\b(?:if|return|raise|break|continue|assert)\b/.test(l) && EPOCH_OR_CANCEL_GUARD_RE.test(l)) {
+      if (pyPositiveGuardIndent >= 0 && curIndent <= pyPositiveGuardIndent) {
+        pyPositiveGuardIndent = -1;
+      }
+      if (pyPendingGuardIndent >= 0) {
+        if (curIndent > pyPendingGuardIndent && /^(?:return|raise|break|continue)\b/.test(trimmed)) {
           guardAfterAwait = true;
+          pyPendingGuardIndent = -1;
+          continue;
         }
-        if (!guardAfterAwait && sinkRe.test(l) && inAdded(ln)) {
+        pyPendingGuardIndent = -1;
+      }
+      if (awaitRe.test(l)) {
+        if (firstAwaitLn > 0 && !guardAfterAwait && pyPositiveGuardIndent < 0 && PY_POST_AWAIT_SINK_RE.test(l) && !/\bawait\b/.test(l.split("=")[0] ?? "")) {
+          // assignment LHS receives awaited RHS: `data = await ...` is local binding unless LHS is `self.x = await ...`!
+          if (/^\s*self\.[A-Za-z_][A-Za-z0-9_]*\s*(?<![=!<>])=(?!=)/.test(l) && inAdded(ln)) {
+            findings.push({
+              path: relPath,
+              symbol: fnName,
+              awaitLine: firstAwaitLn,
+              sinkLine: ln,
+              sinkPreview: (lines[i] ?? l).trim().slice(0, 120),
+              language: "py",
+            });
+          }
+        }
+        if (firstAwaitLn < 0) firstAwaitLn = ln;
+        guardAfterAwait = false;
+        pyPositiveGuardIndent = -1;
+        if (/^\s*self\.[A-Za-z_][A-Za-z0-9_]*\s*(?<![=!<>])=(?!=)/.test(l) && inAdded(ln) && !findings.some((f) => f.sinkLine === ln)) {
           findings.push({
             path: relPath,
             symbol: fnName,
             awaitLine: firstAwaitLn,
             sinkLine: ln,
-            sinkPreview: (rawLines[j] ?? l).trim().slice(0, 110),
-            language: isPy ? "py" : "rs",
+            sinkPreview: (lines[i] ?? l).trim().slice(0, 120),
+            language: "py",
           });
-          break;
+        }
+        continue;
+      }
+      if (firstAwaitLn > 0) {
+        const ifMatch = /^if\s+(.+):\s*(.*)$/.exec(trimmed);
+        if (ifMatch && isTrueTextLifecycleGuard(ifMatch[1]!)) {
+          const inlineBody = ifMatch[2]!.trim();
+          if (/^(?:return|raise|break|continue)\b/.test(inlineBody)) {
+            guardAfterAwait = true;
+            continue;
+          }
+          if (!inlineBody) {
+            // May either early-return on next indented line OR wrap a positive guarded body!
+            const nextNonEmpty = cleanLines.slice(i + 1).find((nl) => nl.trim().length > 0) ?? "";
+            const nextInd = nextNonEmpty.length - nextNonEmpty.trimStart().length;
+            if (nextInd > curIndent && /^(?:return|raise|break|continue)\b/.test(nextNonEmpty.trim())) {
+              pyPendingGuardIndent = curIndent;
+            } else {
+              pyPositiveGuardIndent = curIndent;
+            }
+            continue;
+          }
+        }
+        if (!guardAfterAwait && pyPositiveGuardIndent < 0 && PY_POST_AWAIT_SINK_RE.test(l) && inAdded(ln)) {
+          findings.push({
+            path: relPath,
+            symbol: fnName,
+            awaitLine: firstAwaitLn,
+            sinkLine: ln,
+            sinkPreview: (lines[i] ?? l).trim().slice(0, 120),
+            language: "py",
+          });
         }
       }
-      if (!isPy && opened && braceDepth <= 0) break;
+    } else {
+      // Rust brace-scoped async fn with string-stripped `cleanLines`
+      const localMutexMatch = /\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*=\s*(?:Arc::new\s*\(\s*)?(?:[\w:]+::)?(?:Mutex|RwLock)::new\s*\(/.exec(l);
+      if (localMutexMatch?.[1]) {
+        localRustMutexNames.add(localMutexMatch[1]);
+      }
+      for (const ch of l) {
+        if (ch === "{") braceDepth++;
+        else if (ch === "}") braceDepth--;
+      }
+      if (awaitRe.test(l)) {
+        if (firstAwaitLn < 0) firstAwaitLn = ln;
+        guardAfterAwait = false;
+      } else if (firstAwaitLn > 0) {
+        if (/\b(?:if|match)\b/.test(l) && isTrueTextLifecycleGuard(l) && /\b(?:return|break|continue)\b/.test(l)) {
+          guardAfterAwait = true;
+        } else if (!guardAfterAwait && RS_SHARED_MUTATION_SINK_RE.test(l) && inAdded(ln)) {
+          const touchesOnlyLocalMutex = [...localRustMutexNames].some((nm) =>
+            new RegExp(`\\b${escapeRegexLiteral(nm)}\\.(?:lock|write)\\b`).test(l),
+          );
+          if (!touchesOnlyLocalMutex) {
+            findings.push({
+              path: relPath,
+              symbol: fnName,
+              awaitLine: firstAwaitLn,
+              sinkLine: ln,
+              sinkPreview: (lines[i] ?? l).trim().slice(0, 120),
+              language: "rs",
+            });
+          }
+        }
+      }
+      if (!hm && braceDepth <= 0 && firstAwaitLn !== ln) {
+        inAsyncFn = false;
+      }
     }
-    if (findings.length >= 6) break;
   }
-
   return findings;
 }
 
 /**
- * Analyze intra-monolith state & lifetime islands inside a large function/component/class (`>=250L`).
+ * Intra-module state & lifetime ownership slicer for `>=220L` TS/TSX monoliths.
  */
 export function analyzeMonolithOwnershipIslands(params: {
   path: string;
@@ -329,10 +641,23 @@ export function analyzeMonolithOwnershipIslands(params: {
   const sf = ts.createSourceFile(relPath, norm, ts.ScriptTarget.Latest, true, kind);
   const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
 
-  // Locate target container function/component (largest >=200L function/arrow or matching `symbol`)
-  let targetBody: TypeScriptModule.Block | undefined;
-  let targetName = symbol || "";
-  let bestSpan = 0;
+  const unwrapFunctionLikeInitializer = (expr: TypeScriptModule.Expression): TypeScriptModule.FunctionExpression | TypeScriptModule.ArrowFunction | undefined => {
+    if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return expr;
+    if (ts.isParenthesizedExpression(expr)) return unwrapFunctionLikeInitializer(expr.expression);
+    if (ts.isCallExpression(expr)) {
+      for (const arg of expr.arguments) {
+        const inner = unwrapFunctionLikeInitializer(arg);
+        if (inner) return inner;
+      }
+    }
+    return undefined;
+  };
+
+  let exactBody: TypeScriptModule.Block | undefined;
+  let exactName = "";
+  let largestBody: TypeScriptModule.Block | undefined;
+  let largestName = "";
+  let largestSpan = 0;
 
   const findContainer = (node: TypeScriptModule.Node) => {
     let candName = "";
@@ -340,38 +665,42 @@ export function analyzeMonolithOwnershipIslands(params: {
     if (ts.isFunctionDeclaration(node) && node.body) {
       candName = node.name?.text ?? "default";
       body = node.body;
-    } else if (
-      ts.isVariableDeclaration(node)
-      && ts.isIdentifier(node.name)
-      && node.initializer
-      && (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
-      && ts.isBlock(node.initializer.body)
-    ) {
-      candName = node.name.text;
-      body = node.initializer.body;
+    } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const fnInit = unwrapFunctionLikeInitializer(node.initializer);
+      if (fnInit && ts.isBlock(fnInit.body)) {
+        candName = node.name.text;
+        body = fnInit.body;
+      }
     }
     if (body && ts.isBlock(body)) {
       const span = lineOf(body.getEnd()) - lineOf(body.getStart(sf));
       if (symbol && candName === symbol && span >= 80) {
-        targetBody = body;
-        targetName = candName;
-        bestSpan = Number.MAX_SAFE_INTEGER;
-      } else if (!symbol && span >= 180 && span > bestSpan) {
-        targetBody = body;
-        targetName = candName;
-        bestSpan = span;
+        exactBody = body;
+        exactName = candName;
+      }
+      if (span >= 180 && span > largestSpan) {
+        largestBody = body;
+        largestName = candName;
+        largestSpan = span;
       }
     }
-    if (bestSpan < Number.MAX_SAFE_INTEGER) {
+    if (!exactBody) {
       ts.forEachChild(node, findContainer);
     }
   };
   findContainer(sf);
+  const targetBody = exactBody ?? largestBody;
+  const targetName = exactBody
+    ? exactName
+    : (symbol && largestName && symbol !== largestName ? `${symbol} -> ${largestName}` : (largestName || symbol || ""));
   if (!targetBody) return undefined;
+
+  const targetStartLine = lineOf(targetBody.getStart(sf));
+  const targetEndLine = lineOf(targetBody.getEnd());
 
   const stateSlots: OwnershipStateSlot[] = [];
   const stateByIdent = new Map<string, string>();
-  const units: OwnershipConsumerUnit[] = [];
+  const units: Array<OwnershipConsumerUnit & { calledIdentifiers: Set<string> }> = [];
 
   const collectBoundParamNames = (n: TypeScriptModule.BindingName, out: Set<string>): void => {
     if (ts.isIdentifier(n)) {
@@ -385,178 +714,245 @@ export function analyzeMonolithOwnershipIslands(params: {
     }
   };
 
-  const collectStateTouchesAst = (rootNode: TypeScriptModule.Node): { reads: string[]; writes: string[] } => {
-    const reads: string[] = [];
-    const writes: string[] = [];
-    const walk = (n: TypeScriptModule.Node, shadowed: ReadonlySet<string>): void => {
-      let nextShadowed = shadowed;
+  const collectStateTouchesAst = (rootNode: TypeScriptModule.Node): { reads: string[]; writes: string[]; calls: Set<string> } => {
+    const reads = new Set<string>();
+    const writes = new Set<string>();
+    const calls = new Set<string>();
+
+    const walk = (n: TypeScriptModule.Node, shadowed: Set<string>): void => {
+      let activeShadow = shadowed;
       if (
         ts.isFunctionDeclaration(n)
         || ts.isFunctionExpression(n)
         || ts.isArrowFunction(n)
         || ts.isMethodDeclaration(n)
       ) {
-        const local = new Set(shadowed);
-        for (const p of n.parameters) collectBoundParamNames(p.name, local);
-        if (n.body && ts.isBlock(n.body)) {
-          for (const st of n.body.statements) {
-            if (ts.isVariableStatement(st)) {
-              for (const d of st.declarationList.declarations) collectBoundParamNames(d.name, local);
+        activeShadow = new Set(shadowed);
+        if ((ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)) && n.name) {
+          activeShadow.add(n.name.text);
+        }
+        for (const p of n.parameters) {
+          collectBoundParamNames(p.name, activeShadow);
+        }
+      } else if (ts.isBlock(n)) {
+        activeShadow = new Set(shadowed);
+        for (const st of n.statements) {
+          if (ts.isVariableStatement(st)) {
+            for (const d of st.declarationList.declarations) {
+              collectBoundParamNames(d.name, activeShadow);
             }
+          } else if (ts.isFunctionDeclaration(st) && st.name) {
+            activeShadow.add(st.name.text);
           }
         }
-        nextShadowed = local;
+      } else if (ts.isCatchClause(n) && n.variableDeclaration) {
+        activeShadow = new Set(shadowed);
+        collectBoundParamNames(n.variableDeclaration.name, activeShadow);
       }
+
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && !activeShadow.has(n.expression.text)) {
+        calls.add(n.expression.text);
+      }
+
       if (ts.isIdentifier(n)) {
         const id = n.text;
-        if (!nextShadowed.has(id)) {
-          const par = n.parent;
-          const isNonRefPosition =
-            par
-            && (
-              (ts.isPropertyAccessExpression(par) && par.name === n)
-              || (ts.isPropertyAssignment(par) && par.name === n)
-              || (ts.isBindingElement(par) && (par.name === n || par.propertyName === n))
-              || (ts.isParameter(par) && par.name === n)
-              || (ts.isVariableDeclaration(par) && par.name === n)
-              || ((ts.isFunctionDeclaration(par) || ts.isMethodDeclaration(par)) && par.name === n)
-              || (ts.isJsxAttribute(par) && par.name === n)
-            );
-          if (!isNonRefPosition) {
-            const owner = stateByIdent.get(id);
-            if (owner) {
-              const slot = stateSlots.find((s) => s.name === owner);
-              if (slot?.setter === id) {
-                if (!writes.includes(owner)) writes.push(owner);
-              } else if (!reads.includes(owner)) {
-                reads.push(owner);
-              }
+        if (!activeShadow.has(id) && stateByIdent.has(id)) {
+          const parent = n.parent;
+          const isMemberPropName =
+            parent && ts.isPropertyAccessExpression(parent) && parent.name === n;
+          const isObjPropKey =
+            parent && ts.isPropertyAssignment(parent) && parent.name === n;
+          const isTypePos =
+            parent && (ts.isTypeReferenceNode(parent) || ts.isInterfaceDeclaration(parent) || ts.isTypeAliasDeclaration(parent) || ts.isPropertySignature(parent));
+          const isVarDeclName =
+            parent && (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent)) && parent.name === n && !ts.isShorthandPropertyAssignment(parent);
+          const isJsxAttrName =
+            parent && ts.isJsxAttribute(parent) && parent.name === n;
+
+          if (!isMemberPropName && !isObjPropKey && !isTypePos && !isVarDeclName && !isJsxAttrName) {
+            const slotName = stateByIdent.get(id)!;
+            const slot = stateSlots.find((s) => s.name === slotName);
+            const isRefCurrentMut =
+              slot?.kind === "ref"
+              && parent
+              && ts.isPropertyAccessExpression(parent)
+              && parent.expression === n
+              && parent.name.text === "current"
+              && parent.parent
+              && ts.isBinaryExpression(parent.parent)
+              && parent.parent.left === parent
+              && parent.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+            if (slot?.setter === id || isRefCurrentMut) {
+              writes.add(slotName);
+            } else {
+              reads.add(slotName);
             }
           }
         }
       }
-      ts.forEachChild(n, (c) => walk(c, nextShadowed));
+
+      ts.forEachChild(n, (child) => walk(child, activeShadow));
     };
-    walk(rootNode, new Set());
-    return { reads, writes };
+
+    walk(rootNode, new Set<string>());
+    return { reads: [...reads], writes: [...writes], calls };
   };
 
-  // Pass 1: Collect all state slots first so handlers declared earlier (`function onChange` above `useState`) still resolve!
+  // Pass 1: Collect all state/ref/reducer/memo declarations first
   for (const stmt of targetBody.statements) {
     if (!ts.isVariableStatement(stmt)) continue;
     for (const decl of stmt.declarationList.declarations) {
-      if (!decl.initializer) continue;
+      if (!decl.initializer || !ts.isCallExpression(decl.initializer)) continue;
+      const callee = decl.initializer.expression.getText(sf).replace(/^React\./, "");
       const ln = lineOf(decl.getStart(sf));
-      const initText = decl.initializer.getText(sf);
 
-      if (ts.isArrayBindingPattern(decl.name) && /\buse(?:State|Reducer|QueryState)\s*[<(]/.test(initText)) {
-        const e0 = decl.name.elements[0];
-        const e1 = decl.name.elements[1];
-        const sName = e0 && ts.isBindingElement(e0) && ts.isIdentifier(e0.name) ? e0.name.text : undefined;
-        const setName = e1 && ts.isBindingElement(e1) && ts.isIdentifier(e1.name) ? e1.name.text : undefined;
-        if (sName) {
-          stateSlots.push({ name: sName, ...(setName ? { setter: setName } : {}), kind: "state", line: ln });
-          stateByIdent.set(sName, sName);
-          if (setName) stateByIdent.set(setName, sName);
+      if ((callee === "useState" || callee === "useReducer") && ts.isArrayBindingPattern(decl.name)) {
+        const [el0, el1] = decl.name.elements;
+        const valName = el0 && ts.isBindingElement(el0) && ts.isIdentifier(el0.name) ? el0.name.text : undefined;
+        const setName = el1 && ts.isBindingElement(el1) && ts.isIdentifier(el1.name) ? el1.name.text : undefined;
+        if (valName) {
+          stateSlots.push({ name: valName, setter: setName, kind: callee === "useReducer" ? "reducer" : "state", line: ln });
+          stateByIdent.set(valName, valName);
+          if (setName) stateByIdent.set(setName, valName);
         }
-        continue;
-      }
-
-      if (ts.isObjectBindingPattern(decl.name) && /\buse(?:Query|Mutation|InfiniteQuery|SuspenseQuery|Context|[A-Z][A-Za-z0-9_]*Store)\s*[<(]/.test(initText)) {
-        const kind: OwnershipStateSlot["kind"] = /\buseContext\b/.test(initText)
-          ? "context"
-          : /Store\b/.test(initText)
-            ? "store"
-            : "query";
-        const bound = new Set<string>();
-        collectBoundParamNames(decl.name, bound);
-        for (const bName of bound) {
-          stateSlots.push({ name: bName, kind, line: ln });
-          stateByIdent.set(bName, bName);
-        }
-        continue;
-      }
-
-      if (ts.isIdentifier(decl.name)) {
+      } else if ((callee === "useRef" || callee === "useMemo") && ts.isIdentifier(decl.name)) {
         const name = decl.name.text;
-        if (/\buseRef\s*[<(]/.test(initText)) {
-          stateSlots.push({ name, kind: "ref", line: ln });
-          stateByIdent.set(name, name);
-        } else if (/\buse(?:Query|Mutation|InfiniteQuery|SuspenseQuery)\s*[<(]/.test(initText)) {
-          stateSlots.push({ name, kind: "query", line: ln });
-          stateByIdent.set(name, name);
-        } else if (/\buseContext\s*[<(]/.test(initText)) {
-          stateSlots.push({ name, kind: "context", line: ln });
-          stateByIdent.set(name, name);
-        } else if (/\buse[A-Z][A-Za-z0-9_]*Store\s*[<(]/.test(initText)) {
-          stateSlots.push({ name, kind: "store", line: ln });
-          stateByIdent.set(name, name);
-        }
+        stateSlots.push({ name, kind: callee === "useRef" ? "ref" : "memo", line: ln });
+        stateByIdent.set(name, name);
       }
     }
   }
 
-  // Pass 2: Collect consumer units using lexical-scope-aware AST identifier resolution
+  // Pass 2: Collect all effects, callbacks, local handlers, AND JSX return consumers
   for (const stmt of targetBody.statements) {
     if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
-        if (!decl.initializer || !ts.isIdentifier(decl.name)) continue;
-        const name = decl.name.text;
-        if (stateByIdent.has(name)) continue;
+        if (!decl.initializer) continue;
         const ln = lineOf(decl.getStart(sf));
-        const initText = decl.initializer.getText(sf);
-        const isCallback = /\buseCallback\s*[<(]/.test(initText);
-        const isMemo = /\buseMemo\s*[<(]/.test(initText);
-        const isFnInit = ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer);
-        if (isCallback || isMemo || isFnInit) {
-          const sLn = ln;
-          const eLn = lineOf(decl.getEnd());
-          const { reads, writes } = collectStateTouchesAst(decl.initializer);
+        const endLn = lineOf(decl.getEnd());
+
+        if (ts.isCallExpression(decl.initializer)) {
+          const callee = decl.initializer.expression.getText(sf).replace(/^React\./, "");
+          if ((callee === "useCallback" || callee === "useMemo") && ts.isIdentifier(decl.name)) {
+            const cbName = decl.name.text;
+            const bodyText = decl.initializer.getText(sf);
+            const { reads, writes, calls } = collectStateTouchesAst(decl.initializer);
+            units.push({
+              name: cbName,
+              kind: "callback",
+              startLine: ln,
+              endLine: endLn,
+              reads,
+              writes,
+              hasLifetimeHandle: LIFETIME_HANDLE_RE.test(bodyText),
+              calledIdentifiers: calls,
+            });
+          }
+        } else if ((ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) && ts.isIdentifier(decl.name)) {
+          const fnName = decl.name.text;
+          const bodyText = decl.initializer.getText(sf);
+          const { reads, writes, calls } = collectStateTouchesAst(decl.initializer);
           units.push({
-            name,
-            kind: isCallback ? "callback" : isMemo ? "memo" : "function",
-            startLine: sLn,
-            endLine: eLn,
+            name: fnName,
+            kind: "handler",
+            startLine: ln,
+            endLine: endLn,
             reads,
             writes,
-            hasLifetimeHandle: LIFETIME_HANDLE_RE.test(initText),
+            hasLifetimeHandle: LIFETIME_HANDLE_RE.test(bodyText),
+            calledIdentifiers: calls,
           });
         }
       }
-    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-      const fnText = stmt.getText(sf);
-      const { reads, writes } = collectStateTouchesAst(stmt);
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      const fnName = stmt.name.text;
+      const bodyText = stmt.body.getText(sf);
+      const { reads, writes, calls } = collectStateTouchesAst(stmt);
       units.push({
-        name: stmt.name.text,
-        kind: "function",
+        name: fnName,
+        kind: "handler",
         startLine: lineOf(stmt.getStart(sf)),
         endLine: lineOf(stmt.getEnd()),
         reads,
         writes,
-        hasLifetimeHandle: LIFETIME_HANDLE_RE.test(fnText),
+        hasLifetimeHandle: LIFETIME_HANDLE_RE.test(bodyText),
+        calledIdentifiers: calls,
       });
-    } else if (ts.isExpressionStatement(stmt)) {
-      const exprText = stmt.getText(sf);
-      if (/^\s*(?:React\.)?use(?:Effect|LayoutEffect)\s*\(/.test(exprText)) {
-        const sLn = lineOf(stmt.getStart(sf));
-        const eLn = lineOf(stmt.getEnd());
-        const { reads, writes } = collectStateTouchesAst(stmt.expression);
+    } else if (ts.isExpressionStatement(stmt) && ts.isCallExpression(stmt.expression)) {
+      const callee = stmt.expression.expression.getText(sf).replace(/^React\./, "");
+      if (callee === "useEffect" || callee === "useLayoutEffect") {
+        const startLn = lineOf(stmt.getStart(sf));
+        const endLn = lineOf(stmt.getEnd());
+        const exprText = stmt.expression.getText(sf);
+        const { reads, writes, calls } = collectStateTouchesAst(stmt.expression);
         units.push({
-          name: `effect@L${sLn}`,
+          name: `effect@L${startLn}`,
           kind: "effect",
-          startLine: sLn,
-          endLine: eLn,
+          startLine: startLn,
+          endLine: endLn,
           reads,
           writes,
           hasLifetimeHandle: LIFETIME_HANDLE_RE.test(exprText),
+          calledIdentifiers: calls,
         });
+      }
+    } else if (ts.isReturnStatement(stmt) && stmt.expression) {
+      // Capture inline JSX handlers (`<input value={filter} onChange={(e) => setFilter(...)} />`)
+      // for states not already owned by a named handler/effect!
+      const walkJsxInline = (n: TypeScriptModule.Node) => {
+        if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n)) {
+          const openEl = ts.isJsxElement(n) ? n.openingElement : n;
+          for (const attr of openEl.attributes.properties) {
+            if (
+              ts.isJsxAttribute(attr)
+              && attr.initializer
+              && ts.isJsxExpression(attr.initializer)
+              && attr.initializer.expression
+              && (ts.isArrowFunction(attr.initializer.expression) || ts.isFunctionExpression(attr.initializer.expression))
+            ) {
+              const { reads, writes, calls } = collectStateTouchesAst(attr.initializer.expression);
+              if (reads.length > 0 || writes.length > 0) {
+                const ln = lineOf(attr.getStart(sf));
+                units.push({
+                  name: `jsx:${attr.name.getText(sf)}@L${ln}`,
+                  kind: "jsx",
+                  startLine: ln,
+                  endLine: lineOf(attr.getEnd()),
+                  reads,
+                  writes,
+                  hasLifetimeHandle: false,
+                  calledIdentifiers: calls,
+                });
+              }
+            }
+          }
+        }
+        ts.forEachChild(n, walkJsxInline);
+      };
+      walkJsxInline(stmt.expression);
+    }
+  }
+
+  // Propagate intra-component helper calls (`open -> load -> quote/selected`) across 2 fixed-point hops
+  const unitByName = new Map(units.map((u) => [u.name, u]));
+  for (let hop = 0; hop < 2; hop++) {
+    for (const u of units) {
+      for (const calleeName of u.calledIdentifiers) {
+        const target = unitByName.get(calleeName);
+        if (!target || target === u) continue;
+        for (const r of target.reads) {
+          if (!u.reads.includes(r)) u.reads.push(r);
+        }
+        for (const w of target.writes) {
+          if (!u.writes.includes(w)) u.writes.push(w);
+        }
       }
     }
   }
 
   if (stateSlots.length === 0 && units.length < 3) return undefined;
 
-  // Identify high-fanout bridge states (consumed by >= 4 units — these cause prop-bag explosions if cut through!)
+  // Sub-linear capped bridge threshold (`4..8`) so 4,800L / 145-unit monoliths separate true cross-cutting bridge states (`mapRef`, `viewState`) cleanly!
   const consumerCountByState = new Map<string, number>();
   for (const s of stateSlots) consumerCountByState.set(s.name, 0);
   for (const u of units) {
@@ -566,7 +962,7 @@ export function analyzeMonolithOwnershipIslands(params: {
     }
   }
 
-  const bridgeThreshold = Math.max(4, Math.ceil(units.length * 0.35));
+  const bridgeThreshold = Math.min(8, Math.max(4, Math.ceil(Math.sqrt(Math.max(1, units.length)) * 1.15)));
   const bridgeSet = new Set<string>();
   const bridgeStates: Array<{ name: string; consumerCount: number; line: number }> = [];
   for (const s of stateSlots) {
@@ -628,14 +1024,16 @@ export function analyzeMonolithOwnershipIslands(params: {
       states: stList,
       units: memberUnits.slice(0, 6).map((u) => ({ name: u.name, kind: u.kind, span: `L${u.startLine}..${u.endLine}` })),
       bridgeStates: bridgesUsed,
-      unsharedLeaf: bridgesUsed.length <= 1,
+      unsharedLeaf: bridgesUsed.length === 0,
       hasLifetimeSurvivalHazard: hasHazard,
       ...(Number.isFinite(minLn) && maxLn >= minLn ? { suggestedRead: `${relPath}:${minLn}..${Math.min(maxLn, minLn + 180)}` } : {}),
     });
   }
-  islands.sort((a, b) => Number(b.unsharedLeaf) - Number(a.unsharedLeaf) || b.units.length - a.units.length);
+  islands.sort((a, b) => Number(b.unsharedLeaf) - Number(a.unsharedLeaf) || a.bridgeStates.length - b.bridgeStates.length || b.units.length - a.units.length);
 
-  const postAwaitSinks = detectPostAwaitUnguardedSinks(relPath, rawText);
+  const postAwaitSinks = detectPostAwaitUnguardedSinks(relPath, rawText).filter(
+    (s) => s.sinkLine >= targetStartLine && s.sinkLine <= targetEndLine,
+  );
 
   const out: string[] = [
     `=== Intra-Module Ownership & Lifetime Map (${targetName || relPath} · ${lines.length}L · ${stateSlots.length} state/ref slots · ${units.length} effects/handlers) ===`,
@@ -649,7 +1047,9 @@ export function analyzeMonolithOwnershipIslands(params: {
   if (islands.length > 0) {
     out.push(`State & Handler Islands (${islands.length}):`);
     for (const isl of islands.slice(0, 8)) {
-      const tag = isl.unsharedLeaf ? "[CLEAN LEAF]" : `[couples to bridges: ${isl.bridgeStates.join(", ")}]`;
+      const tag = isl.unsharedLeaf
+        ? "[CLEAN LEAF — 0 bridge dependencies]"
+        : `[reads bridge${isl.bridgeStates.length === 1 ? "" : "s"}: ${isl.bridgeStates.join(", ")}]`;
       const life = isl.hasLifetimeSurvivalHazard ? " [lifetime-ref/timer]" : "";
       const uPreview = isl.units.slice(0, 4).map((u) => `${u.name}(${u.span})`).join(", ");
       out.push(`  - ${isl.id} ${tag}${life}: states=[${isl.states.slice(0, 6).join(", ")}] -> ${uPreview || "(JSX-only)"}`);
@@ -675,15 +1075,28 @@ export function analyzeMonolithOwnershipIslands(params: {
   };
 }
 
+function isBuiltinCoercionOrUtilityCall(calleeExpr: TypeScriptModule.Expression, sf: TypeScriptModule.SourceFile): boolean {
+  if (tsIdentCheck(calleeExpr)) {
+    return BUILTIN_NON_FORWARDING_CALLEES.has(calleeExpr.getText(sf));
+  }
+  const txt = calleeExpr.getText(sf);
+  const dotIdx = txt.indexOf(".");
+  if (dotIdx > 0) {
+    return BUILTIN_NON_FORWARDING_NAMESPACES.has(txt.slice(0, dotIdx));
+  }
+  return false;
+}
+
+function tsIdentCheck(e: TypeScriptModule.Expression): boolean {
+  return !e.getText().includes(".");
+}
+
 /**
- * Audit diff files for Contested-Boundary Physics:
- *  - Tramp-data / pass-through parameter bags paired with upstream parent/caller consumer counterevidence
- *  - Post-suspension (`await` / `.await`) unguarded shared-state / network writes
- *  - Competing local state-machine / timer authority alongside store/sync modules
- *  - Cross-feature `export *` barrel import-cone expansion
+ * Audit a working-tree or commit diff for contested-boundary hazards.
  */
 export function auditContestedBoundariesOnDiff(params: {
   root: string;
+  totalCandidateFiles?: number;
   files: ReadonlyArray<{
     path: string;
     status: string;
@@ -702,196 +1115,215 @@ export function auditContestedBoundariesOnDiff(params: {
   for (const file of prodFiles) {
     const ext = extname(file.path).toLowerCase();
     const norm = normalizeToLF(stripBom(file.content).text);
-    const rawLines = splitLogicalLines(norm).lines;
+    const codeOnly = stripCommentsPreserveLines(norm, ext === ".py" ? "python" : "c_like");
+    const codeLines = splitLogicalLines(codeOnly).lines;
 
-    // 1. Post-suspension unguarded shared-state/network sinks (TS/JS, Python, Rust)
+    // 1. Post-await unguarded sinks (scoped to added/modified diff ranges)
     for (const sink of detectPostAwaitUnguardedSinks(file.path, norm, file.addedRanges)) {
       postAwaitSinks.push(sink);
     }
 
     if (!JS_TS_EXTS.has(ext)) continue;
-    const commentFreeCode = stripCommentsPreserveLines(norm, ext);
-    const commentFreeLines = splitLogicalLines(commentFreeCode).lines;
 
-    // 2. Cross-feature wide `export * from` barrel cone warnings
-    for (let idx = 0; idx < commentFreeLines.length; idx++) {
-      const ln = idx + 1;
-      const l = commentFreeLines[idx]!;
-      const bm = /^\s*export\s+\*\s+from\s+['"]([^'"]+)['"]/.exec(l);
-      if (bm?.[1] && bm[1].includes("../")) {
-        const inAdded = !file.addedRanges || file.addedRanges.length === 0 || file.addedRanges.some((r) => ln >= r.start && ln <= r.end);
-        if (inAdded) {
-          barrelConeWarnings.push({
-            path: file.path,
-            line: ln,
-            detail: `export * from "${bm[1]}" re-exports across parent directory boundary — pulls transitive feature modules into entrypoints`,
-          });
+    // 2. Cross-feature `export *` barrel import-cone expansion
+    if (/(?:^|\/)index\.[mc]?[jt]sx?$/i.test(file.path)) {
+      for (let i = 0; i < codeLines.length; i++) {
+        const l = codeLines[i]!.trim();
+        if (/^export\s+\*\s+from\s+["'](?:\.\.\/|@\/)/.test(l)) {
+          const inAdded = !file.addedRanges || file.addedRanges.some((r) => i + 1 >= r.start && i + 1 <= r.end);
+          if (inAdded) {
+            barrelConeWarnings.push({
+              path: file.path,
+              line: i + 1,
+              detail: `Wildcard re-export \`${l.slice(0, 90)}\` pulls cross-parent/alias graph into barrel import cone`,
+            });
+          }
         }
       }
     }
 
-    // 3. Competing local state-machine authority (`>=6` useStates + AbortController/generation alongside sync/store imports)
-    const useStateMatches = [...commentFreeCode.matchAll(/\buseState\s*[<(]/g)].length;
-    const hasManualAbortOrGen = /\bnew\s+AbortController\s*\(/.test(commentFreeCode) || /\b(?:generationRef|requestGen|seqRef|epochRef)\.current\s*\+\+/.test(commentFreeCode);
-    if (useStateMatches >= 6 && hasManualAbortOrGen) {
-      const storeImports: string[] = [];
-      for (const im of commentFreeCode.matchAll(/^\s*import\s+[^\n]*from\s+['"]([^'"]*(?:sync\/|stores?\/|react-query)[^'"]*)['"]/gm)) {
-        if (im[1]) storeImports.push(im[1]);
-      }
-      if (storeImports.length > 0) {
+    // 3. Competing local state-machine authority alongside store/sync imports
+    //    Scoped strictly to newly created files (`A` / `?`) OR modified files that added >=3 new `useState` calls inside `addedRanges`!
+    const isNewFile = file.status === "A" || file.status === "?";
+    const addedCodeSlice = !isNewFile && file.addedRanges && file.addedRanges.length > 0
+      ? file.addedRanges.map((r) => codeLines.slice(Math.max(0, r.start - 1), r.end).join("\n")).join("\n")
+      : codeOnly;
+    const addedUseStateCount = [...addedCodeSlice.matchAll(/\buseState\s*(?:<[^>]+>)?\s*\(/g)].length;
+    const isPrimarySyncOrStoreOwner = /(?:^|\/)(?:use[A-Z]\w*Sync\b|sync\/|stores?\/)/i.test(file.path);
+    if (!isPrimarySyncOrStoreOwner && (isNewFile || addedUseStateCount >= 3)) {
+      const useStateCount = [...codeOnly.matchAll(/\buseState\s*(?:<[^>]+>)?\s*\(/g)].length;
+      const hasManualAbortOrGen =
+        /\bnew\s+AbortController\s*\(/.test(codeOnly)
+        || /\buseRef\s*(?:<[^>]+>)?\s*\(\s*0\s*\)/.test(codeOnly);
+      const storeImports = [...codeOnly.matchAll(/^\s*import\b[^\n]*from\s+["']([^"']*(?:store|sync|query)[^"']*)["']/gim)].map((m) => m[1]!);
+      if (useStateCount >= 6 && hasManualAbortOrGen && storeImports.length > 0) {
         competingAuthority.push({
           path: file.path,
-          line: 1,
-          stateSlots: useStateMatches,
+          stateSlots: useStateCount,
           hasManualAbortOrGen: true,
-          importedStoreOrSync: [...new Set(storeImports)].slice(0, 3),
+          importedStoreOrSync: [...new Set(storeImports)].slice(0, 4),
         });
       }
     }
 
-    // 4. Tramp-data / pass-through parameter bags + upstream consumer counterevidence
+    // 4. Tramp-data / pass-through parameter forwarding + upstream caller counterevidence
     if (!ts) continue;
-    const hookReturnBagCount = [...norm.matchAll(/\bReturnType\s*<\s*typeof\s+use[A-Z][A-Za-z0-9_]*/g)].length;
     const kind = ext.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     const sf = ts.createSourceFile(file.path, norm, ts.ScriptTarget.Latest, true, kind);
     const lineOf = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
 
-    const inspectCallable = (fnName: string, paramsList: readonly TypeScriptModule.ParameterDeclaration[], body: TypeScriptModule.Node, declLine: number) => {
-      if (file.status !== "A" && file.status !== "?" && file.addedRanges && file.addedRanges.length > 0) {
-        const touched = file.addedRanges.some((r) => declLine >= r.start - 5 && declLine <= r.end + 5);
-        if (!touched) return;
+    // Collect `ReturnType<typeof use*>` counts per type/interface declaration so sibling components don't leak counts!
+    const hookBagCountByTypeName = new Map<string, number>();
+    for (const stmt of sf.statements) {
+      if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) {
+        const cnt = [...stmt.getText(sf).matchAll(/\bReturnType<\s*typeof\s+use[A-Z]\w*\s*>/g)].length;
+        if (cnt > 0) hookBagCountByTypeName.set(stmt.name.text, cnt);
       }
-      const paramBindings: string[] = [];
-      const externalPropByLocal = new Map<string, string>();
+    }
+
+    const inspectCallable = (
+      fnName: string,
+      paramsList: TypeScriptModule.NodeArray<TypeScriptModule.ParameterDeclaration>,
+      body: TypeScriptModule.Node,
+      startLn: number,
+    ) => {
+      if (file.addedRanges && file.addedRanges.length > 0 && file.status !== "A" && file.status !== "?") {
+        const endLn = lineOf(body.getEnd());
+        const overlaps = file.addedRanges.some((r) => r.end >= startLn && r.start <= endLn);
+        if (!overlaps) return;
+      }
+
+      const paramLocalToExt = new Map<string, string>();
+      let callableHookBagCount = 0;
       for (const p of paramsList) {
+        if (p.type) {
+          const typeTxt = p.type.getText(sf);
+          callableHookBagCount += [...typeTxt.matchAll(/\bReturnType<\s*typeof\s+use[A-Z]\w*\s*>/g)].length;
+          for (const [tName, cnt] of hookBagCountByTypeName.entries()) {
+            if (new RegExp(`\\b${escapeRegexLiteral(tName)}\\b`).test(typeTxt)) {
+              callableHookBagCount += cnt;
+            }
+          }
+        }
         if (ts.isObjectBindingPattern(p.name)) {
           for (const el of p.name.elements) {
             if (ts.isIdentifier(el.name)) {
               const localName = el.name.text;
-              const extName = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : localName;
-              paramBindings.push(localName);
-              externalPropByLocal.set(localName, extName);
+              const extName = el.propertyName && ts.isIdentifier(el.propertyName)
+                ? el.propertyName.text
+                : localName;
+              paramLocalToExt.set(localName, extName);
             }
           }
         } else if (ts.isIdentifier(p.name)) {
-          paramBindings.push(p.name.text);
-          externalPropByLocal.set(p.name.text, p.name.text);
+          paramLocalToExt.set(p.name.text, p.name.text);
         }
       }
-      if (paramBindings.length < 6 && hookReturnBagCount < 3) return;
+      const paramNames = [...paramLocalToExt.keys()];
+      if (paramNames.length < 6 && callableHookBagCount < 3) return;
 
-      const forwardedOnly: string[] = [];
-      const interpreted: string[] = [];
+      const paramSet = new Set(paramNames);
+      const interpreted = new Set<string>();
+      const forwarded = new Set<string>();
 
-      for (const binding of paramBindings) {
-        let totalUses = 0;
-        let pureForwardUses = 0;
+      const walkUses = (n: TypeScriptModule.Node) => {
+        if (ts.isIdentifier(n) && paramSet.has(n.text)) {
+          const parent = n.parent;
+          const isJsxForward =
+            (ts.isJsxExpression(parent) && ts.isJsxAttribute(parent.parent))
+            || ts.isJsxSpreadAttribute(parent);
+          const isPropForward =
+            (ts.isPropertyAssignment(parent) && parent.initializer === n)
+            || ts.isShorthandPropertyAssignment(parent)
+            || ts.isSpreadAssignment(parent)
+            || (ts.isCallExpression(parent) && parent.arguments.includes(n as any) && !isBuiltinCoercionOrUtilityCall(parent.expression, sf));
+          if (isJsxForward || isPropForward) {
+            forwarded.add(n.text);
+          } else if (
+            !(ts.isPropertyAssignment(parent) && parent.name === n)
+            && !(ts.isJsxAttribute(parent) && parent.name === n)
+          ) {
+            interpreted.add(n.text);
+          }
+        }
+        ts.forEachChild(n, walkUses);
+      };
+      walkUses(body);
 
-        const walkUses = (n: TypeScriptModule.Node) => {
-          if (ts.isIdentifier(n) && n.text === binding) {
-            const par = n.parent;
-            // Skip non-reference label positions (`<Child prop={prop} />` attribute name, `{ prop: prop }` key, `obj.prop` member name)
-            if (
-              par
-              && (
-                (ts.isJsxAttribute(par) && par.name === n)
-                || (ts.isPropertyAssignment(par) && par.name === n)
-                || (ts.isPropertyAccessExpression(par) && par.name === n)
-              )
-            ) {
-              return;
+      const forwardedUntouchedLocal = paramNames.filter((p) => forwarded.has(p) && !interpreted.has(p));
+      const forwardedUntouched = forwardedUntouchedLocal.map((p) => paramLocalToExt.get(p) ?? p);
+      const interpretedLocally = paramNames.filter((p) => interpreted.has(p)).map((p) => paramLocalToExt.get(p) ?? p);
+      const ratio = paramNames.length > 0 ? forwardedUntouched.length / paramNames.length : 0;
+
+      if ((paramNames.length >= 6 && ratio >= 0.55) || callableHookBagCount >= 4) {
+        const upstreamCounterevidence: string[] = [];
+        for (const other of prodFiles) {
+          if (other.path === file.path) continue;
+          if (!other.content.includes(fnName)) continue;
+          const otherLines = splitLogicalLines(normalizeToLF(stripBom(other.content).text)).lines;
+
+          // Map `<FnName extProp={parentVar} {...spreadBag} />` attribute aliases in parent!
+          const parentAliasByExtProp = new Map<string, Set<string>>();
+          const parentSpreadVars = new Set<string>();
+          const jsxTagRe = new RegExp(`<${escapeRegexLiteral(fnName)}\\b([\\s\\S]*?)(?:\\/>|>)`, "g");
+          for (const tagMatch of other.content.matchAll(jsxTagRe)) {
+            const attrsBlob = tagMatch[1] ?? "";
+            for (const attrM of attrsBlob.matchAll(/\b([A-Za-z_$][\w$]*)\s*=\s*\{\s*([A-Za-z_$][\w$]*)\s*\}/g)) {
+              const set = parentAliasByExtProp.get(attrM[1]!) ?? new Set<string>();
+              set.add(attrM[2]!);
+              parentAliasByExtProp.set(attrM[1]!, set);
             }
-            totalUses++;
-            // Pure forwarding patterns:
-            //   - JSX attribute value: `foo={binding}`
-            //   - Shorthand property: `{ binding }`
-            //   - Property assignment value: `{ foo: binding }`
-            //   - Direct call argument: `childFn(binding)`
-            const isJsxForward =
-              par && ts.isJsxExpression(par) && par.expression === n && par.parent && ts.isJsxAttribute(par.parent);
-            const isShorthandForward = par && ts.isShorthandPropertyAssignment(par) && par.name === n;
-            const isPropForward = par && ts.isPropertyAssignment(par) && par.initializer === n;
-            const isCallArgForward = par && ts.isCallExpression(par) && par.arguments.includes(n);
-            if (isJsxForward || isShorthandForward || isPropForward || isCallArgForward) {
-              pureForwardUses++;
+            for (const spM of attrsBlob.matchAll(/\{\s*\.\.\.\s*([A-Za-z_$][\w$]*)\s*\}/g)) {
+              parentSpreadVars.add(spM[1]!);
             }
           }
-          ts.forEachChild(n, walkUses);
-        };
-        walkUses(body);
-        if (totalUses > 0 && pureForwardUses === totalUses) {
-          forwardedOnly.push(binding);
-        } else if (totalUses > 0) {
-          interpreted.push(binding);
-        }
-      }
 
-      const activeTotal = forwardedOnly.length + interpreted.length;
-      const ratio = activeTotal > 0 ? forwardedOnly.length / activeTotal : 0;
-      if ((forwardedOnly.length >= 5 && ratio >= 0.55) || (hookReturnBagCount >= 4 && paramBindings.length >= 5)) {
-        // Scan sibling/parent files in the diff (and immediate parent directory) for upstream consumer counterevidence!
-        const upstreamCounterevidence: string[] = [];
-        for (const cand of prodFiles) {
-          if (cand.path === file.path || !cand.content.includes(fnName)) continue;
-          const candLines = splitLogicalLines(normalizeToLF(cand.content)).lines;
-          const callsComponent = candLines.some((cl) => cl.includes(`<${fnName}`) || cl.includes(`${fnName}(`));
-          if (!callsComponent) continue;
-          for (const fwd of forwardedOnly.slice(0, 12)) {
-            const extProp = externalPropByLocal.get(fwd) ?? fwd;
-            for (let ci = 0; ci < candLines.length; ci++) {
-              const cl = candLines[ci]!;
-              if (cl.includes(`<${fnName}`) || cl.includes(`${fnName}(`)) continue;
-              const memberMatch = new RegExp(`\\b${extProp}\\.([A-Za-z_$][A-Za-z0-9_$]*)`).exec(cl);
-              if (memberMatch?.[1]) {
-                upstreamCounterevidence.push(`${cand.path}:${ci + 1} also reads \`${extProp}.${memberMatch[1]}\``);
-                break;
+          for (const extProp of forwardedUntouched) {
+            const candidateParentVars = new Set<string>([
+              extProp,
+              ...(parentAliasByExtProp.get(extProp) ?? []),
+              ...parentSpreadVars,
+            ]);
+            for (const pVar of candidateParentVars) {
+              const propUseRe = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegexLiteral(pVar)}\\.[A-Za-z_$][\\w$]*`);
+              for (let idx = 0; idx < otherLines.length; idx++) {
+                const ol = otherLines[idx]!;
+                if (ol.includes(`<${fnName}`)) continue;
+                if (propUseRe.test(ol)) {
+                  upstreamCounterevidence.push(`${other.path}:${idx + 1} reads \`${ol.trim().slice(0, 80)}\``);
+                  break;
+                }
               }
+              if (upstreamCounterevidence.length >= 3) break;
             }
             if (upstreamCounterevidence.length >= 3) break;
           }
         }
-        if (upstreamCounterevidence.length === 0) {
-          const parentCandidatePaths = [
-            resolve(params.root, dirname(file.path), "index.tsx"),
-            resolve(params.root, dirname(file.path), "index.ts"),
-          ];
-          for (const absP of parentCandidatePaths) {
-            if (!existsSync(absP)) continue;
-            try {
-              const txt = readFileSync(absP, "utf8");
-              if (!txt.includes(fnName)) continue;
-              const pLines = splitLogicalLines(normalizeToLF(txt)).lines;
-              for (const fwd of forwardedOnly.slice(0, 8)) {
-                const extProp = externalPropByLocal.get(fwd) ?? fwd;
-                for (let ci = 0; ci < pLines.length; ci++) {
-                  const cl = pLines[ci]!;
-                  if (cl.includes(`<${fnName}`) || cl.includes(`${fnName}(`)) continue;
-                  const memberMatch = new RegExp(`\\b${extProp}\\.([A-Za-z_$][A-Za-z0-9_$]*)`).exec(cl);
-                  if (memberMatch?.[1]) {
-                    upstreamCounterevidence.push(`${dirname(file.path)}/${absP.endsWith(".tsx") ? "index.tsx" : "index.ts"}:${ci + 1} also reads \`${extProp}.${memberMatch[1]}\``);
-                    break;
-                  }
-                }
-              }
-            } catch {}
-          }
+
+        if (upstreamCounterevidence.length === 0 && params.root) {
+          try {
+            const absDir = dirname(resolve(params.root, file.path));
+            if (existsSync(absDir)) {
+              // bounded to files already in diff; full-repo caller reach is handled by seam-digest graph
+            }
+          } catch {}
         }
 
         trampData.push({
           path: file.path,
           symbol: fnName,
-          line: declLine,
-          totalParams: paramBindings.length,
-          hookBagParams: hookReturnBagCount,
-          forwardedUntouched: forwardedOnly,
-          interpretedLocally: interpreted,
-          forwardingRatio: Number(ratio.toFixed(2)),
+          line: startLn,
+          totalParams: paramNames.length,
+          forwardedUntouched,
+          interpretedLocally,
+          forwardingRatio: Math.round(ratio * 100) / 100,
+          hookBagParams: callableHookBagCount,
           upstreamCounterevidence: [...new Set(upstreamCounterevidence)].slice(0, 3),
         });
       }
     };
 
-    const walkDecls = (node: TypeScriptModule.Node) => {
+    const visitTop = (node: TypeScriptModule.Node) => {
       if (ts.isFunctionDeclaration(node) && node.name && node.body) {
         inspectCallable(node.name.text, node.parameters, node.body, lineOf(node.getStart(sf)));
       } else if (
@@ -902,15 +1334,17 @@ export function auditContestedBoundariesOnDiff(params: {
       ) {
         inspectCallable(node.name.text, node.initializer.parameters, node.initializer.body, lineOf(node.getStart(sf)));
       }
-      ts.forEachChild(node, walkDecls);
+      ts.forEachChild(node, visitTop);
     };
-    walkDecls(sf);
+    visitTop(sf);
   }
 
   return {
-    trampData: trampData.slice(0, 6),
-    postAwaitSinks: postAwaitSinks.slice(0, 6),
-    competingAuthority: competingAuthority.slice(0, 4),
-    barrelConeWarnings: barrelConeWarnings.slice(0, 4),
+    examinedFiles: prodFiles.length,
+    totalCandidateFiles: params.totalCandidateFiles ?? prodFiles.length,
+    trampData: trampData.slice(0, 10),
+    postAwaitSinks: postAwaitSinks.slice(0, 10),
+    competingAuthority: competingAuthority.slice(0, 6),
+    barrelConeWarnings: barrelConeWarnings.slice(0, 6),
   };
 }

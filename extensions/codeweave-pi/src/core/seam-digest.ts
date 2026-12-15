@@ -2958,8 +2958,13 @@ export async function computeSeamDigest(options: SeamDigestOptions): Promise<Sea
   let contestedBoundaries: ContestedBoundariesDiffReport | undefined;
   if (changedProdCodePaths.length > 0 && !options.signal?.aborted) {
     try {
-      const boundaryInputs = changedProdCodePaths
-        .slice(0, 30)
+      const orderedBoundaryPaths = [...changedProdCodePaths].sort((a, b) => {
+        const aNew = (entryStatusByRel.get(a) ?? "M") === "A" ? 0 : 1;
+        const bNew = (entryStatusByRel.get(b) ?? "M") === "A" ? 0 : 1;
+        return aNew - bNew || a.localeCompare(b);
+      });
+      const boundaryInputs = orderedBoundaryPaths
+        .slice(0, 160)
         .map((rel) => ({
           path: rel,
           status: entryStatusByRel.get(rel) ?? "M",
@@ -2967,7 +2972,11 @@ export async function computeSeamDigest(options: SeamDigestOptions): Promise<Sea
           addedRanges: addedRanges.get(rel),
         }))
         .filter((f) => f.content.length > 0);
-      const cb = auditContestedBoundariesOnDiff({ root: canonRoot, files: boundaryInputs });
+      const cb = auditContestedBoundariesOnDiff({
+        root: canonRoot,
+        totalCandidateFiles: changedProdCodePaths.length,
+        files: boundaryInputs,
+      });
       const hasAny =
         cb.trampData.length > 0
         || cb.postAwaitSinks.length > 0

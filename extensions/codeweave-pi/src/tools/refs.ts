@@ -1576,6 +1576,7 @@ export const REFS_OUTPUT_SCHEMA = {
     comparison: { type: "object" },
     state: { type: "object" },
     neighborhood: { type: "object" },
+    ownership: { type: "object" },
     vault: { type: "object" },
     expectation: { type: "object" },
     negativeProof: { type: "object" },
@@ -3105,12 +3106,14 @@ export function registerRefsTool(
                 for (const line of whyRes.lines) sections.push(line);
               } catch {}
               try {
-                const relDisp = relative(cwd, targetCanon) || basename(targetCanon);
-                monolithOwnership = analyzeMonolithOwnershipIslands({
-                  path: relDisp,
-                  rawText: src,
-                  symbol: symPart,
-                });
+                if (rawView !== "flat") {
+                  const relDisp = relative(cwd, targetCanon) || basename(targetCanon);
+                  monolithOwnership = analyzeMonolithOwnershipIslands({
+                    path: relDisp,
+                    rawText: src,
+                    symbol: symPart,
+                  });
+                }
               } catch {}
             }
           } catch {}

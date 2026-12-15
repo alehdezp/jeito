@@ -813,65 +813,90 @@ function extractTopLevelBoundNamesAst(code: string, filename = "cell.ts"): Set<s
   return out;
 }
 
-/** AST-exact extraction of top-level runtime `import ... from "..."` statements (ignoring strings/templates/comments & `import type`), pinning relative specifiers to `evalCwd`. */
+type PersistedStaticImportEntry = {
+  stmt: string;
+  cwd: string;
+};
+
+/** AST-exact extraction of top-level runtime `import ... from "..."` statements (ignoring strings/templates/comments & `import type`), emitting one single-binding statement per bound name + side-effect imports pinned to `evalCwd`. */
 function extractPersistableStaticImportsAst(
   code: string,
   evalCwd: string,
   filename = "cell.ts",
-): Array<{ boundNames: string[]; normalizedStatement: string }> {
-  const results: Array<{ boundNames: string[]; normalizedStatement: string }> = [];
-  if (!code.includes("import")) return results;
+): {
+  bindings: Array<{ boundName: string; entry: PersistedStaticImportEntry }>;
+  sideEffects: PersistedStaticImportEntry[];
+} {
+  const bindings: Array<{ boundName: string; entry: PersistedStaticImportEntry }> = [];
+  const sideEffects: PersistedStaticImportEntry[] = [];
+  if (!code.includes("import")) return { bindings, sideEffects };
   const ts = getTypeScriptSync();
-  if (!ts) return results;
+  if (!ts) return { bindings, sideEffects };
   const rawStripped = transpileCodemodeRawLiterals(code);
   const sf = ts.createSourceFile(filename, rawStripped, ts.ScriptTarget.ESNext, true, resolveTsScriptKind(ts, filename));
   for (const stmt of sf.statements) {
     if (!ts.isImportDeclaration(stmt)) continue;
-    const ic = stmt.importClause;
-    if (!ic || ic.isTypeOnly) continue;
     if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
     const rawSpec = stmt.moduleSpecifier.text;
-    const resolvedSpec =
-      rawSpec.startsWith("./") || rawSpec.startsWith("../")
-        ? pathToFileURL(resolve(evalCwd, rawSpec)).href
-        : rawSpec;
-    const boundNames: string[] = [];
-    const clauseParts: string[] = [];
+    const resolvedSpec = (() => {
+      if (rawSpec.startsWith("./") || rawSpec.startsWith("../")) {
+        const absBase = resolve(evalCwd, rawSpec);
+        const resolvedTarget = rawSpec.endsWith(".js") || rawSpec.endsWith(".mjs") || rawSpec.endsWith(".cjs")
+          ? (resolveWithExtensions(absBase.replace(/\.(?:m|c)?js$/i, "")) ?? resolveWithExtensions(absBase) ?? absBase)
+          : (resolveWithExtensions(absBase) ?? absBase);
+        return pathToFileURL(resolvedTarget).href;
+      }
+      return rawSpec;
+    })();
+    const ic = stmt.importClause;
+    if (!ic) {
+      sideEffects.push({
+        stmt: `import ${JSON.stringify(resolvedSpec)};`,
+        cwd: evalCwd,
+      });
+      continue;
+    }
+    if (ic.isTypeOnly) continue;
     if (ic.name?.text && !ic.name.text.startsWith("__jeito_")) {
-      boundNames.push(ic.name.text);
-      clauseParts.push(ic.name.text);
+      bindings.push({
+        boundName: ic.name.text,
+        entry: {
+          stmt: `import ${ic.name.text} from ${JSON.stringify(resolvedSpec)};`,
+          cwd: evalCwd,
+        },
+      });
     }
     const nb = ic.namedBindings;
     if (nb) {
       if (ts.isNamespaceImport(nb)) {
         if (nb.name.text && !nb.name.text.startsWith("__jeito_")) {
-          boundNames.push(nb.name.text);
-          clauseParts.push(`* as ${nb.name.text}`);
+          bindings.push({
+            boundName: nb.name.text,
+            entry: {
+              stmt: `import * as ${nb.name.text} from ${JSON.stringify(resolvedSpec)};`,
+              cwd: evalCwd,
+            },
+          });
         }
       } else if (ts.isNamedImports(nb)) {
-        const keptEls: string[] = [];
         for (const el of nb.elements) {
           if (el.isTypeOnly) continue;
           if (el.name.text && !el.name.text.startsWith("__jeito_")) {
-            boundNames.push(el.name.text);
-            keptEls.push(el.propertyName ? `${el.propertyName.text} as ${el.name.text}` : el.name.text);
+            const specPart = el.propertyName ? `${el.propertyName.text} as ${el.name.text}` : el.name.text;
+            bindings.push({
+              boundName: el.name.text,
+              entry: {
+                stmt: `import { ${specPart} } from ${JSON.stringify(resolvedSpec)};`,
+                cwd: evalCwd,
+              },
+            });
           }
-        }
-        if (keptEls.length > 0) {
-          clauseParts.push(`{ ${keptEls.join(", ")} }`);
         }
       }
     }
-    if (boundNames.length > 0 && clauseParts.length > 0) {
-      results.push({
-        boundNames,
-        normalizedStatement: `import ${clauseParts.join(", ")} from ${JSON.stringify(resolvedSpec)};`,
-      });
-    }
   }
-  return results;
+  return { bindings, sideEffects };
 }
-
 /** AST-exact `import.meta` -> `__jeito_import_meta` rewrite preserving 1:1 lines and never corrupting regex literals, strings, or comments. */
 function rewriteImportMetaAst(code: string, filename = "cell.ts"): string {
   if (!code.includes("import") || !code.includes("meta")) return code;
@@ -3120,7 +3145,10 @@ async function resolveAndImport(
       return await import(`${pathToFileURL(targetPath).href}${querySuffixTop}`);
     }
   } else if (bareSpecifierTop.startsWith("file://")) {
-    targetPath = fileURLToPath(bareSpecifierTop);
+    const rawFileTarget = fileURLToPath(bareSpecifierTop);
+    targetPath = rawFileTarget.endsWith(".js") || rawFileTarget.endsWith(".mjs") || rawFileTarget.endsWith(".cjs")
+      ? (resolveWithExtensions(rawFileTarget) ?? resolveWithExtensions(rawFileTarget.replace(/\.(?:m|c)?js$/i, "")) ?? rawFileTarget)
+      : (resolveWithExtensions(rawFileTarget) ?? rawFileTarget);
   } else {
     // Check tsconfig.json paths alias (e.g. `@/utils`) before node_modules resolution
     const aliasTarget = resolveAliasOrExtensionless(bareSpecifierTop, cwd);
@@ -3628,7 +3656,8 @@ export class V8ReplEngine {
 
   // Provenance-tracked live heap ("Hash Authority for RAM")
   private readonly heapBindings = new Map<string, HeapBindingRecord>();
-  private readonly persistedStaticImports = new Map<string, string>();
+  private readonly persistedStaticImports = new Map<string, PersistedStaticImportEntry>();
+  private readonly persistedSideEffectImports: PersistedStaticImportEntry[] = [];
   private pendingHydratedHeapNames: string[] = [];
   private hydrationNoticeEmitted = false;
   private excludedTools = new Set<string>();
@@ -4209,11 +4238,33 @@ export class V8ReplEngine {
       if (tool === "read" && res.value && typeof res.value === "object" && !Array.isArray(res.value)) {
         const argRec = args && typeof args === "object" ? (args as Record<string, unknown>) : undefined;
         const reqPath = typeof argRec?.path === "string" ? argRec.path : undefined;
+        const reqPaths = Array.isArray(argRec?.paths)
+          ? (argRec.paths as unknown[]).filter((p): p is string => typeof p === "string")
+          : (typeof reqPath === "string" && reqPath.includes(",") && Array.isArray((res.value as any).files)
+              ? reqPath.split(",").map((p) => p.trim())
+              : undefined);
         const reqCwdRaw = typeof argRec?.cwd === "string" && argRec.cwd.trim() ? argRec.cwd.trim() : undefined;
         const reqCwd = reqCwdRaw ? (isAbsolute(reqCwdRaw) ? reqCwdRaw : resolve(activeCwd, reqCwdRaw)) : activeCwd;
+        const reqTail = typeof argRec?.tail === "number" && argRec.tail > 0 ? Math.floor(argRec.tail) : undefined;
+        const hasStructuredSlice = Boolean(
+          reqTail !== undefined
+          || (typeof argRec?.grep === "string" && argRec.grep.trim())
+          || (Array.isArray(argRec?.symbols) && argRec.symbols.length > 0),
+        );
+        const wantsRedact = argRec?.redactSecrets === true;
         try {
           if (reqPath) Object.defineProperty(res.value, "_requestedPath", { value: reqPath, enumerable: false, configurable: true });
+          if (reqPaths) Object.defineProperty(res.value, "_requestedPaths", { value: reqPaths, enumerable: false, configurable: true });
           Object.defineProperty(res.value, "_requestedCwd", { value: reqCwd, enumerable: false, configurable: true });
+          if (reqTail !== undefined) Object.defineProperty(res.value, "_tail", { value: reqTail, enumerable: false, configurable: true });
+          if (hasStructuredSlice) Object.defineProperty(res.value, "_hasStructuredSlice", { value: true, enumerable: false, configurable: true });
+          if (wantsRedact) {
+            Object.defineProperty(res.value, "_redactFn", {
+              value: (s: string) => redactSecretsText(s),
+              enumerable: false,
+              configurable: true,
+            });
+          }
         } catch {}
       }
       const framePaths = this.framesBridge.getPaths();
@@ -4653,7 +4704,24 @@ export class V8ReplEngine {
             return await runVerifyProsecute(args[0], { cwd: activeCwd });
           }
           if (prop === "journey") {
-            return await runVerifyJourney(args[0]);
+            return await runVerifyJourney(args[0], {
+              readOnly: engine.readOnly,
+              getVmFetch: () => (engine.mainGlobals?.fetch as typeof globalThis.fetch | undefined),
+              syncVmFetch: (fn) => {
+                const prevDesc = Object.getOwnPropertyDescriptor(engine.mainGlobals, "fetch");
+                Object.defineProperty(engine.mainGlobals, "fetch", {
+                  value: fn,
+                  writable: true,
+                  enumerable: true,
+                  configurable: true,
+                });
+                return () => {
+                  if (prevDesc) {
+                    Object.defineProperty(engine.mainGlobals, "fetch", prevDesc);
+                  }
+                };
+              },
+            });
           }
           let payloadArgs: unknown[] = args;
           if (prop === "race") {
@@ -5724,7 +5792,10 @@ export class V8ReplEngine {
       REAL_FS.mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
       const dest = join(this.sessionDir, V8_HEAP_SNAPSHOT_FILENAME);
       const tmp = `${dest}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-      const staticImports = [...this.persistedStaticImports.values()];
+      const staticImports: Array<{ boundName?: string; stmt: string; cwd: string }> = [
+        ...this.persistedSideEffectImports.map((se) => ({ stmt: se.stmt, cwd: se.cwd })),
+        ...[...this.persistedStaticImports.entries()].map(([bn, entry]) => ({ boundName: bn, stmt: entry.stmt, cwd: entry.cwd })),
+      ];
       const payload = JSON.stringify({ version: 1, savedAt: Date.now(), entries, ...(staticImports.length > 0 ? { staticImports } : {}) });
       REAL_FS.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
       REAL_FS.renameSync(tmp, dest);
@@ -5752,7 +5823,7 @@ export class V8ReplEngine {
       if (!st.isFile() || st.size === 0 || st.size > V8_HEAP_SNAPSHOT_MAX_FILE_BYTES) return;
       const parsed = JSON.parse(REAL_FS.readFileSync(src, "utf8")) as {
         version?: number;
-        staticImports?: string[];
+        staticImports?: Array<string | { boundName?: string; stmt?: string; cwd?: string }>;
         entries?: Array<{
           name?: string;
           value?: unknown;
@@ -5765,24 +5836,61 @@ export class V8ReplEngine {
       if (!parsed) return;
       const hydratedNames: string[] = [];
       if (Array.isArray(parsed.staticImports) && parsed.staticImports.length > 0) {
-        const uniqueImps = [...new Set(parsed.staticImports.filter((s): s is string => typeof s === "string" && s.trim().length > 0))];
-        for (const impStmt of uniqueImps) {
+        for (const rawImp of parsed.staticImports) {
+          const impStmt = typeof rawImp === "string" ? rawImp : String(rawImp?.stmt ?? "");
+          const impCwd = (typeof rawImp === "object" && rawImp?.cwd) ? String(rawImp.cwd) : this.defaultCwd;
+          if (!impStmt.trim()) continue;
+          const fileUrlMatch = /"(file:\/\/[^"]+)"/.exec(impStmt);
+          if (fileUrlMatch?.[1]) {
+            try {
+              const fp = fileURLToPath(fileUrlMatch[1]);
+              const resolvedFp = resolveWithExtensions(fp) ?? resolveWithExtensions(fp.replace(/\.(?:m|c)?js$/i, "")) ?? fp;
+              if (!REAL_FS.existsSync(resolvedFp)) continue;
+            } catch {
+              continue;
+            }
+          }
           try {
             const prepImp = prepareReplCode(impStmt, "__hydrate_imports__.ts");
-            for (const bn of prepImp.topLevelBoundNames) {
-              this.persistedStaticImports.set(bn, impStmt);
-              this.seedConfigurableGlobalSlot(bn);
+            const evalRes = await evalAls.run(
+              {
+                cwd: impCwd,
+                logs: [],
+                readPaths: new Set(),
+                readRuns: new Set(),
+                reranNames: new Set(),
+                staleNotices: [],
+              } as any,
+              async () => {
+                const prevImportFn = this.mainGlobals.__import;
+                this.mainGlobals.__import = (spec: string) =>
+                  resolveAndImport(spec, impCwd, this.sessionDir, this.readOnly);
+                try {
+                  return (await this.session.post("Runtime.evaluate", {
+                    expression: prepImp.expression,
+                    contextId: this.mainContextId,
+                    replMode: true,
+                    awaitPromise: true,
+                    returnByValue: false,
+                  })) as unknown as inspector.Runtime.EvaluateReturnType;
+                } finally {
+                  this.mainGlobals.__import = prevImportFn;
+                }
+              },
+            );
+            if (evalRes?.exceptionDetails) {
+              continue;
             }
-            await this.session.post("Runtime.evaluate", {
-              expression: prepImp.expression,
-              contextId: this.mainContextId,
-              replMode: true,
-              awaitPromise: true,
-              returnByValue: false,
-            });
             await this.syncLexicalMirror();
-            for (const bn of prepImp.topLevelBoundNames) {
-              if (!hydratedNames.includes(bn)) hydratedNames.push(bn);
+            if (prepImp.topLevelBoundNames.length === 0) {
+              this.persistedSideEffectImports.push({ stmt: impStmt, cwd: impCwd });
+            } else {
+              for (const bn of prepImp.topLevelBoundNames) {
+                this.persistedStaticImports.delete(bn);
+                this.persistedStaticImports.set(bn, { stmt: impStmt, cwd: impCwd });
+                this.seedConfigurableGlobalSlot(bn);
+                if (!hydratedNames.includes(bn)) hydratedNames.push(bn);
+              }
             }
           } catch {}
         }
@@ -7130,11 +7238,16 @@ export class V8ReplEngine {
         const exportedFns = extractPortableExportedFunctions(req.code, new Set(afterBindings.keys()), this.internalKeys);
         const exportedMap = new Map(exportedFns.map((f) => [f.name, f]));
         const importedInCell = new Set<string>();
-        for (const imp of extractPersistableStaticImportsAst(req.code, alsCtx.cwd || this.defaultCwd)) {
-          for (const bn of imp.boundNames) {
-            importedInCell.add(bn);
-            this.persistedStaticImports.set(bn, imp.normalizedStatement);
+        const extractedImports = extractPersistableStaticImportsAst(req.code, alsCtx.cwd || this.defaultCwd);
+        for (const se of extractedImports.sideEffects) {
+          if (!this.persistedSideEffectImports.some((e) => e.stmt === se.stmt && e.cwd === se.cwd)) {
+            this.persistedSideEffectImports.push(se);
           }
+        }
+        for (const imp of extractedImports.bindings) {
+          importedInCell.add(imp.boundName);
+          this.persistedStaticImports.delete(imp.boundName);
+          this.persistedStaticImports.set(imp.boundName, imp.entry);
         }
 
         for (const [name, val] of afterBindings.entries()) {
@@ -7247,7 +7360,7 @@ export class V8ReplEngine {
         ...(memory.softLimitExceeded ? { memoryWarning: `REPL worker RSS (${memory.rssMB} MB) exceeded soft limit (${memory.softLimitMB} MB); consider reset().` } : {}),
       };
     } finally {
-      restoreActiveProsecuteMutations();
+      restoreActiveProsecuteMutations(true);
       restoreJourneyGlobalFetch();
       if (prevDataPathEnv === undefined) {
         delete process.env.JEITO_DATA_PATH;
@@ -7271,7 +7384,7 @@ export class V8ReplEngine {
   }
 
   close(): void {
-    restoreActiveProsecuteMutations();
+    restoreActiveProsecuteMutations(true);
     restoreJourneyGlobalFetch();
     this.framesBridge.close();
     this.restoreHostWebGlobals();

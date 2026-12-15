@@ -4,7 +4,7 @@
 // `FrameStore 50x`, and Pi tools) with >32 KB console.log + return spill into FrameStore.
 import { stripTypeScriptTypes } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { type EvidenceStore, formatEvidenceSize } from "./codemode-evidence.ts";
 import type { CodemodeLibStore } from "./codemode-lib.ts";
 import { computeCellHash } from "./codemode-patch.ts";
@@ -710,16 +710,15 @@ export function createV8ReplHostToolHandler(opts: {
       }
       if (callKey) capabilityLedger?.record(callKey, tool);
       const CWD_ACCEPTING_TOOLS = new Set(["bash", "read", "grep", "find", "ls", "refs", "diff", "docs_search", "edit", "write", "lsp_validate"]);
-      const effectiveArgs = (
-        cwd
-        && CWD_ACCEPTING_TOOLS.has(tool)
-        && args
-        && typeof args === "object"
-        && !Array.isArray(args)
-        && (args as Record<string, unknown>).cwd === undefined
-      )
-        ? { ...(args as Record<string, unknown>), cwd }
-        : (args ?? {});
+      let effectiveArgs: unknown = args ?? {};
+      if (cwd && CWD_ACCEPTING_TOOLS.has(tool) && effectiveArgs && typeof effectiveArgs === "object" && !Array.isArray(effectiveArgs)) {
+        const argObj = effectiveArgs as Record<string, unknown>;
+        if (argObj.cwd === undefined) {
+          effectiveArgs = { ...argObj, cwd };
+        } else if (typeof argObj.cwd === "string" && argObj.cwd.trim() && !argObj.cwd.trim().startsWith("@lab") && !argObj.cwd.trim().startsWith("~") && !isAbsolute(argObj.cwd.trim())) {
+          effectiveArgs = { ...argObj, cwd: resolve(cwd, argObj.cwd.trim()) };
+        }
+      }
       let outcome: any;
       let thrownNotFound = false;
       try {

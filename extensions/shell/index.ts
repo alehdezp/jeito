@@ -1333,9 +1333,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
                       "",
                       "[Helper Honesty Contract — Do NOT silently prune bold options to look neat]",
                       "End your report with `### Honest Counter-Check` (3 concise bullets):",
-                      "1. **Boldest high-ceiling bet & obstacle solved:** the deepest simplification/design you committed to and how you solved its hardest v0.1 obstacle (never bury a 20x design behind a fixable plumbing excuse; if an assigned fence forces pass-through coupling, surface that tension 1-on-1 before bulk generation).",
-                      "2. **Proven promises vs. unproved coupling:** what you verified in real bytes/runtime vs. inherited assumptions still unproven.",
-                      "3. **Break-case / discriminating observation:** the concrete condition or runtime observation that would flip this call.",
+                      "1. **Boldest high-ceiling bet & obstacle solved:** the deepest simplification/mechanism you committed to (or tested) and how its key obstacle was handled.",
+                      "2. **Proven promises vs. unproved coupling:** what you verified in real bytes/runtime vs. assumptions still unverified.",
+                      "3. **Break-case / discriminating observation:** the concrete condition or observation that flips this call.",
                     ].join("\n");
                 targetObj[field] = `${spine.capsule}${honestyContract}\n\n${targetObj[field]}`;
               }
@@ -1761,11 +1761,10 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             const st = String(parsed?.status ?? "").toLowerCase();
             const ws = String(parsed?.workState ?? "").toLowerCase();
             const del = String(parsed?.delivery ?? "").toLowerCase();
-            if (st === "starting" || st === "running" || st === "queued") return true;
-            if (ws === "working" && !parsed?.summary) return true;
-            if (del === "started" || del === "steered" || del === "queued") return true;
-          } catch {}
-          return false;
+            return st === "starting" || st === "running" || st === "queued" || (ws === "working" && !parsed?.summary) || del === "started" || del === "steered" || del === "queued";
+          } catch {
+            return false;
+          }
         })();
         if (joinedText.trim() && !isAsyncT3LaunchAck) {
           const childReceipt = computeChildFramesHostReceipt(frames, {
@@ -1863,12 +1862,9 @@ export default function(pi: any, options?: { sessionsDir?: string }) {
             const st = String(parsed?.status ?? "").toLowerCase();
             const ws = String(parsed?.workState ?? "").toLowerCase();
             const del = String(parsed?.delivery ?? "").toLowerCase();
-            if (st === "starting" || st === "running" || st === "queued") return true;
-            if (ws === "working" && !parsed?.summary) return true;
-            if (del === "started" || del === "steered" || del === "queued") return true;
+            if (st === "starting" || st === "running" || st === "queued" || (ws === "working" && !parsed?.summary) || del === "started" || del === "steered" || del === "queued") return true;
             if (executedTool === "mcp__t3-code__t3_thread_read" && parsed?.thread) {
-              const tid = String(parsed.thread?.threadId ?? "");
-              if (parsed.thread?.createdBy === "user" || !tid.includes("delegated-task")) return true;
+              return parsed.thread?.createdBy === "user" || !String(parsed.thread?.threadId ?? "").includes("delegated-task");
             }
           } catch {}
           return false;

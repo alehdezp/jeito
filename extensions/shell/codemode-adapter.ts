@@ -5538,16 +5538,14 @@ function buildCodemodeExecContext(
           throw new Error(`Host ctx.executeTool unavailable for tool '${name}'`);
         }
         const CWD_ACCEPTING_SUBTOOLS = new Set(["bash", "read", "grep", "find", "ls", "refs", "diff", "docs_search", "edit", "write", "lsp_validate"]);
-        const forwardedArgs = (
-          opts.cwdOverride
-          && CWD_ACCEPTING_SUBTOOLS.has(name)
-          && args
-          && typeof args === "object"
-          && !Array.isArray(args)
-          && args.cwd === undefined
-        )
-          ? { ...args, cwd: opts.cwdOverride }
-          : args;
+        let forwardedArgs = args;
+        if (opts.cwdOverride && CWD_ACCEPTING_SUBTOOLS.has(name) && args && typeof args === "object" && !Array.isArray(args)) {
+          if (args.cwd === undefined) {
+            forwardedArgs = { ...args, cwd: opts.cwdOverride };
+          } else if (typeof args.cwd === "string" && args.cwd.trim() && !args.cwd.trim().startsWith("@lab") && !args.cwd.trim().startsWith("~") && !isAbsolute(args.cwd.trim())) {
+            forwardedArgs = { ...args, cwd: resolve(opts.cwdOverride, args.cwd.trim()) };
+          }
+        }
         const forwardedOpts = opts.cwdOverride
           ? { ...callOpts, cwd: opts.cwdOverride, insideCodemode: true, ...(opts.rootId ? { parentToolCallId: opts.rootId } : {}) }
           : { ...callOpts, insideCodemode: true, ...(opts.rootId ? { parentToolCallId: opts.rootId } : {}) };
@@ -7187,10 +7185,21 @@ export function createCodemodeAdapter(native: any, session: any, options: {
         const wsExtra: string[] = [];
         const sessionBaseCwd = ctx?.cwd ? resolve(String(ctx.cwd)) : process.cwd();
         if (cwdOverride && resolve(resolvedEffectiveCwd) !== sessionBaseCwd) {
+          const nowMs = Date.now();
+          const shaCache: Map<string, { sha: string; expiresAt: number }> =
+            (globalThis as any).__jeitoWtShortShaCache
+            ?? ((globalThis as any).__jeitoWtShortShaCache = new Map<string, { sha: string; expiresAt: number }>());
+          const canonKey = resolve(resolvedEffectiveCwd);
+          const hit = shaCache.get(canonKey);
           let wtSha = "";
-          try {
-            wtSha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: resolvedEffectiveCwd, encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] }).trim();
-          } catch {}
+          if (hit && hit.expiresAt > nowMs) {
+            wtSha = hit.sha;
+          } else {
+            try {
+              wtSha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: resolvedEffectiveCwd, encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] }).trim();
+            } catch {}
+            shaCache.set(canonKey, { sha: wtSha, expiresAt: nowMs + 5_000 });
+          }
           wsExtra.push(`[cwd: ${basename(resolvedEffectiveCwd)}${wtSha ? `@${wtSha}` : ""} (${resolvedEffectiveCwd})]`);
         }
         if (!announcedWsLibsCwds.has(resolvedEffectiveCwd)) {

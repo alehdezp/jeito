@@ -103,10 +103,14 @@ const SECRET_WORKSPACE_EXACT_NAMES = new Set([
   "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 ]);
 const SECRET_WORKSPACE_DIRS = new Set([".ssh", ".aws", ".gnupg"]);
+import { posix } from "node:path";
 const DOT_CONFIG_CREDENTIAL_PARENTS = new Set([
   ".pi", ".claude", ".cursor", ".codex", ".config", ".mcp", ".gemini", ".agents", ".opencode",
 ]);
 const DOT_CONFIG_SCOPED_SECRET_NAMES = new Set(["mcp.json", "models.json"]);
+const NON_SECRET_PLUGIN_MANIFEST_DIRS = new Set([
+  "plugins", "plugin", "skills", "examples", "templates", "fixtures", "schemas", "packages", "extensions",
+]);
 
 function stripReadSelectorForSecretCheck(filePath: string): string {
   const trimmed = String(filePath ?? "").trim();
@@ -123,16 +127,19 @@ export function isSecretWorkspacePath(filePath: string): boolean {
   if (typeof filePath !== "string" || !filePath) return false;
   const cleanedPath = stripReadSelectorForSecretCheck(filePath);
   if (!cleanedPath) return false;
-  const segments = cleanedPath.split(/[\\/]+/).filter((seg) => Boolean(seg) && seg !== ".");
+  const normalized = posix.normalize(cleanedPath.replace(/\\/g, "/"));
+  const segments = normalized.split("/").filter((seg) => Boolean(seg) && seg !== "." && seg !== "..");
   for (let idx = 0; idx < segments.length - 1; idx++) {
     if (SECRET_WORKSPACE_DIRS.has(segments[idx]!.toLowerCase())) return true;
   }
-  const base = (segments[segments.length - 1] ?? cleanedPath).toLowerCase();
+  const base = (segments[segments.length - 1] ?? normalized).toLowerCase();
   if (base === ".env" || base.startsWith(".env.")) return true;
   if (SECRET_WORKSPACE_EXACT_NAMES.has(base)) return true;
   if (DOT_CONFIG_SCOPED_SECRET_NAMES.has(base)) {
     if (segments.length <= 1) return true;
-    if (segments.slice(0, -1).some((seg) => DOT_CONFIG_CREDENTIAL_PARENTS.has(seg.toLowerCase()))) return true;
+    const parentSegments = segments.slice(0, -1).map((seg) => seg.toLowerCase());
+    if (parentSegments.some((seg) => DOT_CONFIG_CREDENTIAL_PARENTS.has(seg))) return true;
+    if (!parentSegments.some((seg) => NON_SECRET_PLUGIN_MANIFEST_DIRS.has(seg))) return true;
   }
   if (/\.(?:pem|key|p12|pfx|jks)$/.test(base)) return true;
   return false;

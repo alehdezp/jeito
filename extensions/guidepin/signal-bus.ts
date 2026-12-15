@@ -449,20 +449,47 @@ function stripCommentsAndStringsForOpScan(line: string): string {
 export function hasMoneyScalingArithmetic(lines: readonly string[]): boolean {
   const moneyLineIndices: number[] = [];
   const arithLineIndices: number[] = [];
+  const localMoneyAliases = new Set<string>();
+
+  const stripParamAndJsxPassThrough = (line: string): string =>
+    line
+      .replace(/\b[A-Za-z_$][\w$-]*\s*=\s*\{\s*[A-Za-z_$][\w$?.]*\s*\}/g, "")
+      .replace(/((?:export\s+)?function\s+[A-Za-z_$][\w$]*\s*)\(\s*\{[^)]*\}\s*(?::\s*[^)]+)?\)/g, "$1()")
+      .replace(/((?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=]+)?=\s*(?:async\s*)?)\(\s*\{[^)]*\}\s*(?::\s*[^)]+)?\)\s*=>/g, "$1() =>");
+
+  // First pass: capture local variable aliases destructured or assigned from money fields
+  // (e.g. `const { amountCents: amt } = order;` or `const amt = item.priceCents;`)
+  for (const rawLn of lines) {
+    const cleaned = stripCommentsAndStringsForOpScan(rawLn ?? "").trim();
+    if (!cleaned) continue;
+    const aliasScan = stripParamAndJsxPassThrough(cleaned);
+    for (const m of aliasScan.matchAll(/\b([A-Za-z_$][\w$]*)\s*:\s*([A-Za-z_$][\w$]*)\b/g)) {
+      if (hasMoneyDomainTerm(m[1]!) && !/^(?:number|string|boolean|bigint|any|unknown)$/.test(m[2]!)) {
+        localMoneyAliases.add(m[2]!);
+      }
+    }
+    for (const m of aliasScan.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;=]+)/g)) {
+      if (!/^\s*\(\s*\{/.test(m[2]!) && hasMoneyDomainTerm(m[2]!)) {
+        localMoneyAliases.add(m[1]!);
+      }
+    }
+  }
+
+  const lineReferencesMoneyAlias = (line: string): boolean => {
+    if (localMoneyAliases.size === 0) return false;
+    for (const alias of localMoneyAliases) {
+      const esc = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`(?<![A-Za-z0-9_$])${esc}(?![A-Za-z0-9_$])`).test(line)) return true;
+    }
+    return false;
+  };
+
   for (let idx = 0; idx < lines.length; idx += 1) {
     const cleaned = stripCommentsAndStringsForOpScan(lines[idx] ?? "").trim();
     if (!cleaned) continue;
-    // Strip passive JSX prop forwarding (`tripCurrency={props.tripCurrency}`) and pure signature/interface lines
-    // so forwarding money props near unrelated UI pixel layout math (`Math.round(width / 2)`) never false-triggers.
-    const isPureDestructureOrTypeLine =
-      /^(?:export\s+)?(?:interface|type)\s+[A-Za-z_$][\w$]*/.test(cleaned)
-      || (/^(?:const|let|var)\s*\{[^}]+\}\s*=\s*[A-Za-z_$][\w$?.]*\s*;?$/.test(cleaned) && !MONEY_ARITH_OR_ROUNDING_RE.test(cleaned));
-    const domainScanLine = isPureDestructureOrTypeLine
-      ? ""
-      : cleaned
-          .replace(/\b[A-Za-z_$][\w$]*\s*=\s*\{\s*[A-Za-z_$][\w$?.]*\s*\}/g, "")
-          .replace(/((?:export\s+)?function\s+[A-Za-z_$][\w$]*\s*)\(\s*\{[^)]*\}\s*(?::\s*[^)]+)?\)/g, "$1()");
-    const hasDomain = Boolean(domainScanLine.trim()) && hasMoneyDomainTerm(domainScanLine);
+    const isPureTypeLine = /^(?:export\s+)?(?:interface|type)\s+[A-Za-z_$][\w$]*/.test(cleaned);
+    const domainScanLine = isPureTypeLine ? "" : stripParamAndJsxPassThrough(cleaned);
+    const hasDomain = Boolean(domainScanLine.trim()) && (hasMoneyDomainTerm(domainScanLine) || lineReferencesMoneyAlias(domainScanLine));
     const hasArith = MONEY_ARITH_OR_ROUNDING_RE.test(cleaned);
     if (hasDomain && hasArith) return true;
     if (hasDomain) moneyLineIndices.push(idx);

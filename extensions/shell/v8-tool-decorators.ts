@@ -287,34 +287,134 @@ function parseJsonOrJsonlText(raw: string, pathHint = ""): unknown {
   }
 }
 
-/** Strip line/symbol/raw selectors from a read path like `src/huge.json:1..40` or `src/huge.json:full`. */
-function stripReadSelector(rawPath: string): { barePath: string; hasPartialSelector: boolean; lineRange?: { start: number; end?: number } } {
-  const s = rawPath.trim();
-  const rangeMatch = /^(.+?):L?(\d+)(?:(?:\.\.|-)L?(\d+)|(\+)(\d+)|(-))?(?::raw)?$/i.exec(s);
-  if (rangeMatch && rangeMatch[1]) {
-    const start = Math.max(1, Number(rangeMatch[2]));
-    let end: number | undefined;
-    if (rangeMatch[3] !== undefined) end = Math.max(start, Number(rangeMatch[3]));
-    else if (rangeMatch[4] === "+" && rangeMatch[5] !== undefined) end = start + Math.max(1, Number(rangeMatch[5])) - 1;
-    else if (rangeMatch[6] === "-") end = undefined;
-    else end = start;
-    return { barePath: rangeMatch[1], hasPartialSelector: true, lineRange: { start, end } };
+type ParsedReadSelector = {
+  barePath: string;
+  hasPartialSelector: boolean;
+  lineRanges?: Array<{ start: number; end?: number }>;
+  negTail?: number;
+  symbolName?: string;
+};
+
+/** Strip line/multi-range/tail/symbol/grep/raw selectors from a read path like `src/a.ts:1..40,50..60`, `a.ts:-5`, `a.ts::sym`, or `a.ts:sym`. */
+function stripReadSelector(rawPath: string): ParsedReadSelector {
+  const s = rawPath.trim().replace(/:raw$/i, "");
+  // Inline regex grep `big.ts?/pattern/flags`
+  const inlineGrep = /^(.+?)\?\/.+\/[A-Za-z]*$/.exec(s);
+  if (inlineGrep?.[1]) {
+    return { barePath: inlineGrep[1], hasPartialSelector: true };
   }
-  const m = /^(.+?)(?::(\d+(?:\.\.|-|\+)\d*|::.+|:full|:raw))(?::raw)?$/i.exec(s);
-  if (m && m[1]) {
-    const sel = m[2] || "";
-    const isFull = /^:?full$/i.test(sel) || /^:?raw$/i.test(sel);
-    return { barePath: m[1], hasPartialSelector: !isFull };
-  }
-  const dbl = /^(.+?)::(.+)$/.exec(s);
-  if (dbl && dbl[1]) {
-    return { barePath: dbl[1], hasPartialSelector: true };
-  }
-  const colonFull = /^(.+?):(?:full|raw)(?::raw)?$/i.exec(s);
-  if (colonFull && colonFull[1]) {
+  // Explicit `:full` / `::full` / `:raw`
+  const colonFull = /^(.+?)::?full$/i.exec(s);
+  if (colonFull?.[1]) {
     return { barePath: colonFull[1], hasPartialSelector: false };
   }
+  // Double-colon `path::Symbol`
+  const dbl = /^(.+?)::(.+)$/.exec(s);
+  if (dbl?.[1] && dbl[2]) {
+    return { barePath: dbl[1], hasPartialSelector: true, symbolName: dbl[2].trim() };
+  }
+  // Negative tail `path:-N`
+  const negTailMatch = /^(.+?):-(\d+)$/.exec(s);
+  if (negTailMatch?.[1] && negTailMatch[2]) {
+    return { barePath: negTailMatch[1], hasPartialSelector: true, negTail: Math.max(1, Number(negTailMatch[2])) };
+  }
+  // Single or comma-separated line ranges: `path:1..2,9..10` or `path:20+10` or `path:20-`
+  const colonIdx = (() => {
+    const startSearch = /^[A-Za-z]:[\\/]/.test(s) ? 2 : 0;
+    return s.indexOf(":", startSearch);
+  })();
+  if (colonIdx > 0) {
+    const bare = s.slice(0, colonIdx);
+    const sel = s.slice(colonIdx + 1).trim();
+    if (/^L?\d+(?:(?:\.\.|-)L?\d+|\+\d+|-)?(?:\s*,\s*L?\d+(?:(?:\.\.|-)L?\d+|\+\d+|-)?)*$/i.test(sel)) {
+      const ranges: Array<{ start: number; end?: number }> = [];
+      for (const chunk of sel.split(",")) {
+        const rm = /^L?(\d+)(?:(?:\.\.|-)L?(\d+)|(\+)(\d+)|(-))?$/i.exec(chunk.trim());
+        if (!rm) continue;
+        const start = Math.max(1, Number(rm[1]));
+        let end: number | undefined;
+        if (rm[2] !== undefined) end = Math.max(start, Number(rm[2]));
+        else if (rm[3] === "+" && rm[4] !== undefined) end = start + Math.max(1, Number(rm[4])) - 1;
+        else if (rm[5] === "-") end = undefined;
+        else end = start;
+        ranges.push({ start, end });
+      }
+      if (ranges.length > 0) {
+        return { barePath: bare, hasPartialSelector: true, lineRanges: ranges };
+      }
+    }
+    // Single-colon symbol selector `a.ts:trickySym`
+    if (/^[A-Za-z_$][\w$.#/-]*$/.test(sel) && !/^(?:full|raw)$/i.test(sel)) {
+      return { barePath: bare, hasPartialSelector: true, symbolName: sel };
+    }
+  }
   return { barePath: s, hasPartialSelector: false };
+}
+
+function extractNumberedBodyLinesFromReadText(textVal: string): { lines: string[]; firstLineNo?: number } {
+  const numbered: string[] = [];
+  let firstLineNo: number | undefined;
+  for (const ln of textVal.split(/\r?\n/)) {
+    if (/^\[(?:Connected|Edges|Certified|Subfolder|Same-file|Governing|Behavioral-shift|ACP guardrail)\b/.test(ln)) break;
+    const m = /^(\d+):(.*)$/.exec(ln);
+    if (m) {
+      if (firstLineNo === undefined) firstLineNo = Number(m[1]);
+      numbered.push(m[2]!);
+    }
+  }
+  return { lines: numbered, firstLineNo };
+}
+
+function sliceBraceBalancedSymbolFromLines(allLines: string[], startLine1Based: number): string {
+  const startIdx = Math.max(0, startLine1Based - 1);
+  let depth = 0;
+  let sawOpenBrace = false;
+  let endIdx = allLines.length - 1;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inBlockComment = false;
+  for (let i = startIdx; i < allLines.length; i++) {
+    const ln = allLines[i]!;
+    for (let j = 0; j < ln.length; j++) {
+      const ch = ln[j]!;
+      const nxt = ln[j + 1] ?? "";
+      if (inBlockComment) {
+        if (ch === "*" && nxt === "/") {
+          inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+      if (!inSingle && !inDouble && !inTemplate) {
+        if (ch === "/" && nxt === "/") break;
+        if (ch === "/" && nxt === "*") {
+          inBlockComment = true;
+          j++;
+          continue;
+        }
+      }
+      if (ch === "\\" && (inSingle || inDouble || inTemplate)) {
+        j++;
+        continue;
+      }
+      if (!inDouble && !inTemplate && ch === "'") { inSingle = !inSingle; continue; }
+      if (!inSingle && !inTemplate && ch === "\"") { inDouble = !inDouble; continue; }
+      if (!inSingle && !inDouble && ch === "`") { inTemplate = !inTemplate; continue; }
+      if (inSingle || inDouble || inTemplate) continue;
+      if (ch === "{") {
+        sawOpenBrace = true;
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (sawOpenBrace && depth <= 0) {
+          endIdx = i;
+          return allLines.slice(startIdx, endIdx + 1).join("\n");
+        }
+      }
+    }
+  }
+  return allLines.slice(startIdx, endIdx + 1).join("\n");
 }
 
 function readUnclippedTextForReadResult(
@@ -326,39 +426,62 @@ function readUnclippedTextForReadResult(
     : "";
   const pathStr = reqPathStr || (typeof self.path === "string" ? self.path.trim() : "");
   if (!pathStr) return undefined;
-  const { barePath, hasPartialSelector, lineRange } = stripReadSelector(pathStr);
-  if (!barePath) return undefined;
+  const parsed = stripReadSelector(pathStr);
+  if (!parsed.barePath) return undefined;
+  const structuredTail = typeof (self as any)._tail === "number" && (self as any)._tail > 0
+    ? Math.floor((self as any)._tail)
+    : undefined;
+  const hasStructuredSlice = Boolean((self as any)._hasStructuredSlice);
+  const redactFn = typeof (self as any)._redactFn === "function" ? ((self as any)._redactFn as (s: string) => string) : undefined;
+  const applyOptRedact = (s: string | undefined): string | undefined =>
+    typeof s === "string" && redactFn ? redactFn(s) : s;
+
   const textVal = typeof self.text === "string" ? self.text : "";
   const acpTruncated =
     textVal.includes("[ACP guardrail:")
     || textVal.includes("The whole file is too large to show")
     || textVal.includes("The whole file was not delivered");
-  if (hasPartialSelector && !lineRange) {
-    // Symbol or section selector (e.g. `a.ts::val`): if `rawText` was stripped over JSON IPC and `self.text`
-    // holds the complete numbered lines, reconstruct exact raw lines directly from `self.text`!
-    if (!acpTruncated && self.summarized !== true && textVal) {
-      const numbered: string[] = [];
-      for (const ln of textVal.split(/\r?\n/)) {
-        if (/^\[(?:Connected|Edges|Certified|Subfolder|Same-file|Governing|Behavioral-shift)\b/.test(ln)) break;
-        const m = /^\d+:(.*)$/.exec(ln);
-        if (m) numbered.push(m[1]!);
+
+  // Structured `{ grep, symbols }` or symbol/grep selector: reconstruct from numbered `self.text` when complete,
+  // or slice symbol body from disk via `firstLineNo` when `>48.8KB` ACP-truncated!
+  if ((parsed.hasPartialSelector && !parsed.lineRanges && !parsed.negTail) || (hasStructuredSlice && !structuredTail)) {
+    const extracted = extractNumberedBodyLinesFromReadText(textVal);
+    if (!acpTruncated && self.summarized !== true && extracted.lines.length > 0) {
+      return applyOptRedact(extracted.lines.join("\n"));
+    }
+    if (acpTruncated && extracted.firstLineNo !== undefined && (parsed.symbolName || hasStructuredSlice)) {
+      const effectiveOpts = typeof (self as any)._requestedCwd === "string" && (self as any)._requestedCwd
+        ? { ...opts, cwd: String((self as any)._requestedCwd) }
+        : opts;
+      const fullDisk = readSafeDiskFile(parsed.barePath, effectiveOpts);
+      if (typeof fullDisk === "string") {
+        const allLines = splitLogicalLines(fullDisk);
+        return applyOptRedact(sliceBraceBalancedSymbolFromLines(allLines, extracted.firstLineNo));
       }
-      if (numbered.length > 0) return numbered.join("\n");
     }
     return undefined;
   }
-  const effectiveOpts = typeof (self as any)._requestedCwd === "string" && (self as any)._requestedCwd
-    ? { ...opts, cwd: String((self as any)._requestedCwd), readDiskFile: undefined }
-    : opts;
-  const fullDisk = readSafeDiskFile(barePath, effectiveOpts);
-  if (typeof fullDisk !== "string") return undefined;
-  if (!lineRange) return fullDisk;
-  const allLines = splitLogicalLines(fullDisk);
-  const startIdx = Math.max(0, lineRange.start - 1);
-  const endIdx = lineRange.end !== undefined ? Math.min(allLines.length, lineRange.end) : allLines.length;
-  return allLines.slice(startIdx, endIdx).join("\n");
-}
 
+  const effectiveOpts = typeof (self as any)._requestedCwd === "string" && (self as any)._requestedCwd
+    ? { ...opts, cwd: String((self as any)._requestedCwd) }
+    : opts;
+  const fullDisk = readSafeDiskFile(parsed.barePath, effectiveOpts);
+  if (typeof fullDisk !== "string") return undefined;
+  const effTail = parsed.negTail ?? structuredTail;
+  if (effTail !== undefined) {
+    const allLines = splitLogicalLines(fullDisk);
+    return applyOptRedact(allLines.slice(Math.max(0, allLines.length - effTail)).join("\n"));
+  }
+  if (!parsed.lineRanges) return applyOptRedact(fullDisk);
+  const allLines = splitLogicalLines(fullDisk);
+  const outChunks: string[] = [];
+  for (const r of parsed.lineRanges) {
+    const startIdx = Math.max(0, r.start - 1);
+    const endIdx = r.end !== undefined ? Math.min(allLines.length, r.end) : allLines.length;
+    outChunks.push(...allLines.slice(startIdx, endIdx));
+  }
+  return applyOptRedact(outChunks.join("\n"));
+}
 function readSafeDiskFile(
   filePath: string,
   opts?: DecorateToolOptions,
@@ -456,7 +579,26 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
   }
   const rec = obj as Record<string, unknown>;
   if (Array.isArray(rec.files)) {
-    for (const item of rec.files) decorateReadResult(item, opts);
+    const reqPaths = Array.isArray((rec as any)._requestedPaths) ? ((rec as any)._requestedPaths as unknown[]) : undefined;
+    const parentCwd = (rec as any)._requestedCwd;
+    const parentRedactFn = (rec as any)._redactFn;
+    for (let idx = 0; idx < rec.files.length; idx++) {
+      const item = rec.files[idx];
+      if (item && typeof item === "object") {
+        try {
+          if (reqPaths && typeof reqPaths[idx] === "string") {
+            Object.defineProperty(item, "_requestedPath", { value: reqPaths[idx], enumerable: false, configurable: true });
+          }
+          if (typeof parentCwd === "string") {
+            Object.defineProperty(item, "_requestedCwd", { value: parentCwd, enumerable: false, configurable: true });
+          }
+          if (typeof parentRedactFn === "function") {
+            Object.defineProperty(item, "_redactFn", { value: parentRedactFn, enumerable: false, configurable: true });
+          }
+        } catch {}
+      }
+      decorateReadResult(item, opts);
+    }
     decorateCollectionResult(rec, "files");
     return obj;
   }
@@ -465,11 +607,12 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
   const hasText = Object.prototype.hasOwnProperty.call(rec, "text");
   if (!hasRaw && !hasText) return obj;
 
-  let resolvedSourceCache: string | undefined;
-  const resolveReadSourceOnce = (self: Record<string, unknown>): string => {
-    if (resolvedSourceCache !== undefined) return resolvedSourceCache;
+  const computeImmutableSnapshotSource = (self: Record<string, unknown>): string => {
     const textVal = typeof self.text === "string" ? self.text : "";
-    const acpTruncated = textVal.includes("[ACP guardrail:") || textVal.includes("The whole file is too large to show") || textVal.includes("The whole file was not delivered");
+    const acpTruncated =
+      textVal.includes("[ACP guardrail:")
+      || textVal.includes("The whole file is too large to show")
+      || textVal.includes("The whole file was not delivered");
     const needsDiskFallback =
       typeof self.rawText !== "string"
       || self.rawText.length === 0
@@ -478,44 +621,26 @@ export function decorateReadResult<T>(obj: T, opts?: DecorateToolOptions): T {
       || acpTruncated;
     if (needsDiskFallback) {
       const diskRaw = readUnclippedTextForReadResult(self, opts);
-      if (typeof diskRaw === "string") {
-        resolvedSourceCache = diskRaw;
-        return diskRaw;
-      }
+      if (typeof diskRaw === "string") return diskRaw;
     }
-    if (typeof self.rawText === "string") {
-      resolvedSourceCache = self.rawText;
-      return self.rawText;
-    }
-    if (typeof self.text === "string") {
-      resolvedSourceCache = self.text;
-      return self.text;
-    }
-    resolvedSourceCache = "";
+    if (typeof self.rawText === "string") return self.rawText;
+    if (typeof self.text === "string") return self.text;
     return "";
   };
-  const getSource = (self: Record<string, unknown>): string => resolveReadSourceOnce(self);
+  // Eagerly freeze one immutable authorized snapshot at `read()` completion time so post-read disk writes NEVER cause snapshot drift!
+  const frozenSnapshotSource: string = computeImmutableSnapshotSource(rec);
+  const getSource = (_self?: Record<string, unknown>): string => frozenSnapshotSource;
   const existingRawVal = typeof rec.rawText === "string" ? rec.rawText : undefined;
-  const needsLazyRawGetter =
+  const needsSnapshotRawGetter =
     existingRawVal === undefined
-    || existingRawVal.length === 0
-    || rec.summarized === true
-    || rec.complete === false
-    || (typeof rec.text === "string" && (rec.text.includes("[ACP guardrail:") || rec.text.includes("The whole file is too large to show") || rec.text.includes("The whole file was not delivered")));
-  if (needsLazyRawGetter) {
+    || existingRawVal !== frozenSnapshotSource;
+  if (needsSnapshotRawGetter) {
     try {
       Object.defineProperty(rec, "rawText", {
         enumerable: false,
         configurable: true,
-        get(this: Record<string, unknown>) {
-          if (resolvedSourceCache !== undefined) return resolvedSourceCache;
-          const diskRaw = readUnclippedTextForReadResult(this, opts);
-          if (typeof diskRaw === "string") {
-            resolvedSourceCache = diskRaw;
-            return diskRaw;
-          }
-          resolvedSourceCache = existingRawVal ?? "";
-          return resolvedSourceCache;
+        get() {
+          return frozenSnapshotSource;
         },
       });
     } catch {}

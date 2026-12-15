@@ -711,7 +711,7 @@ export async function searchDocsWithQmd(query: string, options: QmdDocsOptions):
         const vec = decodeVectorBlob(row.embedding);
         if (!vec || vec.length !== queryVector.length) continue;
         const sim = cosineSimilarity(queryVector, vec);
-        if (Number.isFinite(sim)) {
+        if (Number.isFinite(sim) && sim > 0.05) {
           vecRanked.push({ id: Number(row.id), rawScore: sim });
         }
       }
@@ -874,6 +874,16 @@ export async function searchDocsWithQmd(query: string, options: QmdDocsOptions):
       } else if (semantic.status === "ready" && rawRerank === undefined && rerankScoreById.size > 0) {
         lowRerankWeak++;
         weakReasons.push("low_reranker_signal");
+      } else if (
+        semantic.status === "ready"
+        && rawRerank === undefined
+        && rerankScoreById.size === 0
+        && titlePrior !== EXACT_TITLE_PRIOR
+        && ftsScores.length === 0
+        && (!vectorScores.length || Math.max(...vectorScores) < 0.23)
+      ) {
+        weakVectorWeak++;
+        weakReasons.push("weak_vector_signal");
       }
 
       const rawRolePrior = asksForPlan || titlePrior === EXACT_TITLE_PRIOR ? 0 : rolePrior(role);
@@ -902,7 +912,8 @@ export async function searchDocsWithQmd(query: string, options: QmdDocsOptions):
         retrievalScore = Math.max(...ftsScores) * 0.65 + rrfNorm * 0.35;
         finalScore = retrievalScore + authorityPrior + titlePrior;
       } else {
-        retrievalScore = rrfNorm;
+        const maxLocalVec = vectorScores.length > 0 ? Math.max(...vectorScores) : 0;
+        retrievalScore = maxLocalVec > 0 ? Math.min(rrfNorm, rrfNorm * Math.min(1, maxLocalVec / 0.45)) : rrfNorm;
         finalScore = retrievalScore + authorityPrior + titlePrior;
       }
 

@@ -1,5 +1,5 @@
 // Shared credential & secret redactor for jeito Shell (bash raw D9 + codemode Evidence store).
-import { isAbsolute, relative } from "node:path";
+import { isAbsolute, posix, relative } from "node:path";
 
 const CREDENTIAL_FILE_RE = /(?:^|[\s"'/=,:;(`{])(?:\.env(?:\.[A-Za-z0-9_.-]+)?|(?:auth|mcp|models|credentials|secrets)\.json)(?:$|[\s"'/;:,|&>)}\]])/i;
 
@@ -43,9 +43,14 @@ const JSON_GENERIC_KEY_RE = /("key"\s*:\s*)"((?:\\.|[^"\\\r\n])+)"/g;
 // Strict ALL-UPPERCASE env assignments only (case-sensitive; catches AWS_SECRET_ACCESS_KEY, STRIPE_SECRET_KEY,
 // GITHUB_TOKEN, DATABASE_URL, CONNECTION_STRING while never mangling camelCase/lowercase monkey, primaryKey, maxTokens, author).
 const ENV_QUOTED_ASSIGNMENT_RE = new RegExp(
-  `((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?(?:(?:const|let|var)[ \\t]+)?${UPPER_ENV_CREDENTIAL_KEY_NAMES}(?:[ \\t]*:[ \\t]*[^=;\\r\\n]+)?[ \\t]*=[ \\t]*)(?:"((?:\\\\.|[^"\\\\\\r\\n])+)"|'((?:\\\\.|[^'\\\\\\r\\n])+)')`,
+  `((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?(?:(?:const|let|var)[ \\t]+)?(${UPPER_ENV_CREDENTIAL_KEY_NAMES})(?:[ \\t]*:[ \\t]*[^=;\\r\\n]+)?[ \\t]*=[ \\t]*)(?:"((?:\\\\.|[^"\\\\\\r\\n])+)"|'((?:\\\\.|[^'\\\\\\r\\n])+)')`,
   "gm",
 );
+const SOURCE_CODE_SECRET_CONST_NAME_RE =
+  /^(?:[A-Z0-9]+_)*(?:API_KEY|SECRET_KEY|PRIVATE_KEY|ACCESS_KEY|SIGNING_KEY|ENCRYPTION_KEY|MASTER_KEY|CLIENT_SECRET|APP_SECRET|WEBHOOK_SECRET|SIGNING_SECRET|SESSION_SECRET|JWT_SECRET|SECRET|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|BEARER_TOKEN|API_TOKEN|BOT_TOKEN|GITHUB_TOKEN|TOKEN|PASSWORD|PASSWD|PWD|DATABASE_URL|CONNECTION_STRING)(?:_[A-Z0-9]+)*$/;
+const NON_SECRET_PLUGIN_MANIFEST_DIRS = new Set([
+  "plugins", "plugin", "skills", "examples", "templates", "fixtures", "schemas", "packages", "extensions",
+]);
 const ENV_BARE_ASSIGNMENT_RE = new RegExp(
   `((?:^|[\\r\\n;])[ \\t]*(?:export[ \\t]+)?(?:(?:const|let|var)[ \\t]+)?${UPPER_ENV_CREDENTIAL_KEY_NAMES}[ \\t]*=[ \\t]*)([^\\s"'#;,]+)`,
   "gm",
@@ -190,23 +195,29 @@ export function isSecretWorkspacePath(
     : (typeof optsOrBaseCwd === "object" && optsOrBaseCwd !== null ? optsOrBaseCwd.baseCwd : undefined);
   const cleanedPath = rawFs ? filePath.trim() : stripReadSelectorSuffix(filePath);
   if (!cleanedPath) return false;
-  const segments = cleanedPath.split(/[\\/]+/).filter((seg: string) => Boolean(seg) && seg !== ".");
+  const slashPath = cleanedPath.replace(/\\/g, "/");
+  const normalized = posix.normalize(slashPath);
+  const segments = normalized.split("/").filter((seg: string) => Boolean(seg) && seg !== "." && seg !== "..");
   for (let idx = 0; idx < segments.length; idx++) {
     const lower = segments[idx]!.toLowerCase();
     if (idx < segments.length - 1 && SECRET_DIR_SEGMENTS.has(lower)) return true;
   }
-  const base = (segments[segments.length - 1] ?? cleanedPath).toLowerCase();
+  const base = (segments[segments.length - 1] ?? normalized).toLowerCase();
   if (base === ".env" || base.startsWith(".env.")) return true;
   if (SECRET_EXACT_NAMES.has(base)) return true;
   if (DOT_CONFIG_SCOPED_SECRET_NAMES.has(base)) {
     if (segments.length <= 1) return true;
-    if (segments.slice(0, -1).some((seg: string) => DOT_CONFIG_CREDENTIAL_PARENTS.has(seg.toLowerCase()))) return true;
-    if (baseCwd && isAbsolute(cleanedPath)) {
-      const rel = relative(baseCwd, cleanedPath);
+    const parentSegments = segments.slice(0, -1).map((seg: string) => seg.toLowerCase());
+    if (parentSegments.some((seg: string) => DOT_CONFIG_CREDENTIAL_PARENTS.has(seg))) return true;
+    if (baseCwd && isAbsolute(normalized)) {
+      const rel = relative(baseCwd.replace(/\\/g, "/"), normalized).replace(/\\/g, "/");
       if (!rel.startsWith("..") && !isAbsolute(rel)) {
-        const relSegs = rel.split(/[\\/]+/).filter((seg: string) => Boolean(seg) && seg !== ".");
+        const relSegs = posix.normalize(rel).split("/").filter((seg: string) => Boolean(seg) && seg !== ".");
         if (relSegs.length <= 1) return true;
       }
+    }
+    if (!parentSegments.some((seg: string) => NON_SECRET_PLUGIN_MANIFEST_DIRS.has(seg))) {
+      return true;
     }
   }
   if (/\.(?:pem|key|p12|pfx|jks)$/.test(base)) return true;
@@ -264,7 +275,7 @@ export function redactSecretsText(text: string, options: { credentialFile?: bool
     .replace(URL_QUERY_CREDENTIAL_RE, (full, prefix, val) => (
       val === "[REDACTED]" ? full : `${prefix}[REDACTED]`
     ))
-    .replace(ENV_QUOTED_ASSIGNMENT_RE, (full, prefix, dqVal, sqVal) => {
+    .replace(ENV_QUOTED_ASSIGNMENT_RE, (full, prefix, _varName, dqVal, sqVal) => {
       const quote = dqVal !== undefined ? "\"" : "'";
       const val = String(dqVal ?? sqVal ?? "");
       return val.trim() === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`;
@@ -299,10 +310,17 @@ export function redactSourceSafeSecretsText(text: string): string {
     .replace(JS_INSPECT_ENV_CREDENTIAL_KEY_RE, (full, prefix, quote, val) => (
       val === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`
     ))
-    .replace(ENV_QUOTED_ASSIGNMENT_RE, (full, prefix, dqVal, sqVal) => {
+    .replace(ENV_QUOTED_ASSIGNMENT_RE, (full, prefix, varName, dqVal, sqVal) => {
       const quote = dqVal !== undefined ? "\"" : "'";
       const val = String(dqVal ?? sqVal ?? "");
-      return val.trim() === "[REDACTED]" ? full : `${prefix}${quote}[REDACTED]${quote}`;
+      const trimmedVal = val.trim();
+      if (trimmedVal === "[REDACTED]") return full;
+      const isCodeDecl = /\b(?:const|let|var)\b/.test(String(prefix));
+      if (isCodeDecl) {
+        if (!SOURCE_CODE_SECRET_CONST_NAME_RE.test(String(varName ?? ""))) return full;
+        if (trimmedVal.length < 6 || trimmedVal.startsWith("/")) return full;
+      }
+      return `${prefix}${quote}[REDACTED]${quote}`;
     });
 }
 

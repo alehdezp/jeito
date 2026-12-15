@@ -2,10 +2,20 @@
 // Uses Pi's native `ctx.modelRegistry.streamSimple` directly (0 new top-level tool schemas, 0 OS-pane yields,
 // works identically in Herdr, Ghostty CLI, spawned subagents, and headless `pi -p` runs).
 // Auto-anchors every brainstorm room to the session's chronological Verbatim Human-Intent Spine (zero lead-agent spin).
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { resolve } from "node:path";
+import {
+  SPECIALIST_ROSTER_STORE_KEY,
+  buildResumeDeltaForSession,
+  captureWorkspaceDigestSnapshot,
+  computeFileTag8,
+  diffWorkspaceSnapshots,
+  executeTeamEvict,
+  executeTeamMarkFailure,
+  executeTeamPrepareAssignment,
+  executeTeamRoster,
+  recordSpecialistCompletion,
+  type SpecialistRosterEntry,
+} from "./codemode-team-roster.ts";
 
 const AUTOMATED_WAKE_RE =
   /^\s*(?:\/steer\b|steer:|\[T3 Code:\s+the agent in T3 thread\b|Sub-agent\s+"[^"]+"\s+(?:completed|failed|cancelled|interrupted|pinged)|Persistent specialist\s+"[^"]+"\s+completed|Delegated task\s+\S+.*\[(?:completed|failed|cancelled)\]|\[Subagent\s+"[^"]+"\s+auto-folded|\[smart:|\[Zoom-Out Check\]|\[Alignment Check\]|\[Neon Deep-Inquiry Frame|\[Quoted Baseline Quarantine\]|\[completion-claim-gate\]|\[HARNESS-NOTE|\[UNRESOLVED FAILING TEST|\[2-strike-invert\]|Continue from where you left off\.)/i;
@@ -38,7 +48,7 @@ function compactLongPaste(text: string, maxChars = 480): string {
  */
 export function parseT3AssistantCitations(raw: string): string {
   if (!raw || !raw.includes("<assistant_citations>")) return raw;
-  const openTag = "<assistant_citations>";
+  const openBlockRe = /<assistant_citations>\s*(?=\[)/g;
   const closeTag = "</assistant_citations>";
   const proseParts: string[] = [];
   const extracted: string[] = [];
@@ -67,25 +77,20 @@ export function parseT3AssistantCitations(raw: string): string {
     return -1;
   };
   while (cursor < raw.length) {
-    const openIdx = raw.indexOf(openTag, cursor);
-    if (openIdx < 0) {
+    openBlockRe.lastIndex = cursor;
+    const match = openBlockRe.exec(raw);
+    if (!match) {
       const tail = raw.slice(cursor).replace(/\[assistant-quote-\d+\]/g, "").replace(/\n{3,}/g, "\n\n").trim();
       if (tail) proseParts.push(tail);
       break;
     }
+    const openIdx = match.index;
     const before = raw.slice(cursor, openIdx).replace(/\[assistant-quote-\d+\]/g, "").replace(/\n{3,}/g, "\n\n").trim();
     if (before) proseParts.push(before);
-    const innerStart = openIdx + openTag.length;
-    const bracketStart = raw.indexOf("[", innerStart);
-    const arrayEnd = bracketStart >= 0 ? findMatchingJsonArrayEnd(raw, bracketStart) : -1;
-    const searchCloseFrom = arrayEnd >= 0 ? arrayEnd + 1 : innerStart;
-    const closeIdx = raw.indexOf(closeTag, searchCloseFrom);
-    if (closeIdx < 0) {
-      const rest = raw.slice(openIdx).replace(/\[assistant-quote-\d+\]/g, "").trim();
-      if (rest) proseParts.push(rest);
-      break;
-    }
-    if (bracketStart >= 0 && arrayEnd > bracketStart && bracketStart < closeIdx) {
+    const bracketStart = openIdx + match[0].length;
+    const arrayEnd = findMatchingJsonArrayEnd(raw, bracketStart);
+    const closeIdx = arrayEnd >= 0 ? raw.indexOf(closeTag, arrayEnd + 1) : -1;
+    if (arrayEnd > bracketStart) {
       try {
         const arr = JSON.parse(raw.slice(bracketStart, arrayEnd + 1));
         if (Array.isArray(arr)) {
@@ -99,6 +104,16 @@ export function parseT3AssistantCitations(raw: string): string {
           }
         }
       } catch {}
+    }
+    if (closeIdx < 0) {
+      if (arrayEnd > bracketStart) {
+        const trailing = raw.slice(arrayEnd + 1).replace(/\[assistant-quote-\d+\]/g, "").trim();
+        if (trailing) proseParts.push(trailing);
+      } else {
+        const rest = raw.slice(openIdx).replace(/\[assistant-quote-\d+\]/g, "").trim();
+        if (rest) proseParts.push(rest);
+      }
+      break;
     }
     cursor = closeIdx + closeTag.length;
   }
@@ -124,7 +139,6 @@ export interface IntentPinRecord {
 
 const INTENT_PIN_STORE_KEY = "__jeito_intent_pin_v1__";
 const INTENT_TREE_STORE_KEY = "__jeito_intent_tree_v1__";
-const SPECIALIST_ROSTER_STORE_KEY = "__jeito_specialist_roster_v1__";
 
 export interface IntentSubgoalRecord {
   id: string;
@@ -167,19 +181,6 @@ export interface IntentTreeState {
   bets: Record<string, IntentBetRecord>;
 }
 
-export interface SpecialistRosterEntry {
-  name: string;
-  zone: string;
-  role: string;
-  sessionFile?: string;
-  persistent?: boolean;
-  frameHandle?: string;
-  snapshot: Record<string, string>;
-  resumeCount: number;
-  failStreak: number;
-  inFlight: boolean;
-  updatedAt: number;
-}
 const PLAN_FILE_PATH_RE = /(?:^|[\s`'"(])(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|py|rs|go|java|kt|swift|rb|php|sql|yaml|yml|toml|json|md)\b|\b[A-Za-z0-9_-]+\.(?:ts|tsx|js|mjs|py|rs|go|sql):(?:\d+|[A-Za-z_])/i;
 const PLAN_STEP_RECIPE_RE = /(?:^|\n)\s*(?:1\.\s+(?:edit|modify|update|create|write|patch|add|delete|refactor|run)\b|step\s+1\b)/i;
 
@@ -248,70 +249,72 @@ export function formatLivingIntentCapsule(spine: { count: number; totalHumanProm
   const full = [...headerLines, spine.text, ...pinLines].join("\n");
   if (full.length <= maxChars) return full;
 
-  // Tail-first (newest-first) bounding: ALWAYS preserve [Human #1] origin + the newest human turns
-  // at the bottom + active pin notes — eliding middle historical turns rather than chopping recent pivots!
-  const promptRows = spine.text.split("\n").filter(Boolean);
-  if (promptRows.length <= 1) {
-    const tailKept = full.slice(-(maxChars - 28)).trimStart();
-    return `… [older context condensed]\n${tailKept}`;
-  }
-  const headerText = headerLines.join("\n");
-  const rawPinText = pinLines.join("\n");
-  const maxPinBudget = Math.max(0, Math.floor(maxChars * 0.42));
-  const boundedPinText = rawPinText.length > maxPinBudget
-    ? `${rawPinText.slice(0, Math.max(0, maxPinBudget - 4)).trimEnd()}…`
-    : rawPinText;
-  const ellipsisLine = "… [earlier human turn(s) condensed — latest human turns preserved below] …";
-  const spineBudget = Math.max(
-    240,
-    maxChars - headerText.length - (boundedPinText ? boundedPinText.length + 1 : 0) - ellipsisLine.length - 16,
-  );
-  const firstMax = Math.max(60, Math.floor(spineBudget * 0.25));
-  const firstRow = promptRows[0]!.length > firstMax
-    ? `${promptRows[0]!.slice(0, firstMax - 1).trimEnd()}…`
-    : promptRows[0]!;
-  const fitSingleRowPreservingTail = (row: string, maxLen: number): string => {
-    if (row.length <= maxLen) return row;
-    if (maxLen <= 40) return row.slice(-maxLen);
-    const headLen = Math.floor((maxLen - 5) * 0.45);
+  // Split strictly on `[Human #N]:` turn boundaries so multi-line prompts stay intact as single turns!
+  const fitSingleTurn = (turn: string, maxLen: number): string => {
+    if (turn.length <= maxLen) return turn;
+    if (maxLen <= 40) return turn.slice(0, maxLen);
+    const headLen = Math.floor((maxLen - 5) * 0.55);
     const tailLen = maxLen - 5 - headLen;
-    return `${row.slice(0, headLen).trimEnd()} … ${row.slice(-tailLen).trimStart()}`;
+    return `${turn.slice(0, headLen).trimEnd()} … ${turn.slice(-tailLen).trimStart()}`;
   };
+  const promptTurns = spine.text.split(/\n(?=\[Human #\d+\]:)/).filter(Boolean);
+  const headerText = headerLines.join("\n");
+  const fitPinLine = (ln: string, maxLen: number): string => {
+    if (ln.length <= maxLen) return ln;
+    if (maxLen <= 32) return ln.slice(0, maxLen);
+    const headLen = Math.min(34, Math.floor((maxLen - 5) * 0.36));
+    const tailLen = maxLen - 5 - headLen;
+    return `${ln.slice(0, headLen).trimEnd()} … ${ln.slice(-tailLen).trimStart()}`;
+  };
+  const fitPinLines = (lines: string[], budget: number): string => {
+    if (lines.length === 0 || budget <= 0) return "";
+    const joined = lines.join("\n");
+    if (joined.length <= budget) return joined;
+    const perLine = Math.max(24, Math.floor((budget - lines.length) / lines.length));
+    const fitted = lines.map((ln) => fitPinLine(ln, perLine)).join("\n");
+    return fitted.length <= budget ? fitted : fitSingleTurn(fitted, budget);
+  };
+  const maxPinBudget = pinLines.length > 0 ? Math.max(120, Math.floor(maxChars * 0.48)) : 0;
+  const boundedPinText = fitPinLines(pinLines, maxPinBudget);
+
+  if (promptTurns.length <= 1) {
+    const availSpine = Math.max(40, maxChars - headerText.length - (boundedPinText ? boundedPinText.length + 1 : 0) - 2);
+    const singleTurn = fitSingleTurn(promptTurns[0] ?? spine.text, availSpine);
+    return boundedPinText
+      ? [headerText, singleTurn, boundedPinText].join("\n")
+      : [headerText, singleTurn].join("\n");
+  }
+
+  const ellipsisLine = "… [earlier human turn(s) condensed — latest human turns preserved below] …";
+  const rawSpineBudget = maxChars - headerText.length - (boundedPinText ? boundedPinText.length + 1 : 0) - ellipsisLine.length - 4;
+  const spineBudget = Math.max(80, rawSpineBudget);
+  const firstMax = Math.max(40, Math.floor(spineBudget * 0.25));
+  const firstRow = promptTurns[0]!.length > firstMax
+    ? `${promptTurns[0]!.slice(0, firstMax - 1).trimEnd()}…`
+    : promptTurns[0]!;
   const newestRows: string[] = [];
   let used = firstRow.length + 1;
-  for (let i = promptRows.length - 1; i >= 1; i -= 1) {
-    const row = promptRows[i]!;
+  for (let i = promptTurns.length - 1; i >= 1; i -= 1) {
+    const row = promptTurns[i]!;
     if (used + row.length + 1 <= spineBudget) {
       newestRows.unshift(row);
       used += row.length + 1;
     } else if (newestRows.length === 0) {
-      const avail = Math.max(80, spineBudget - used - 2);
-      newestRows.unshift(fitSingleRowPreservingTail(row, avail));
+      const avail = Math.max(32, spineBudget - used - 1);
+      newestRows.unshift(fitSingleTurn(row, avail));
       break;
     } else {
       break;
     }
   }
-  const elidedCount = Math.max(0, promptRows.length - 1 - newestRows.length);
+  const elidedCount = Math.max(0, promptTurns.length - 1 - newestRows.length);
   const boundedSpine = elidedCount > 0
     ? [firstRow, ellipsisLine, ...newestRows].join("\n")
     : [firstRow, ...newestRows].join("\n");
   const assembled = boundedPinText
     ? [headerText, boundedSpine, boundedPinText].join("\n")
     : [headerText, boundedSpine].join("\n");
-  return assembled.length <= maxChars ? assembled : assembled.slice(0, maxChars);
-}
-
-function computeFileTag8(absPath: string): string | undefined {
-  try {
-    if (!existsSync(absPath)) return undefined;
-    const st = statSync(absPath);
-    if (!st.isFile() || st.size > 512_000) return undefined;
-    const norm = readFileSync(absPath, "utf8").replace(/\r\n?/g, "\n");
-    return createHash("sha256").update(norm).digest("hex").slice(0, 8).toUpperCase();
-  } catch {
-    return undefined;
-  }
+  return assembled.length <= maxChars ? assembled : fitSingleTurn(assembled, maxChars);
 }
 
 function getIntentTreeState(store?: CouncilKvStore): IntentTreeState {
@@ -490,15 +493,28 @@ export function executeIntentBet(rawArgs: unknown, ctx: any, store: CouncilKvSto
         "intent.bet({ id?, bet, defaultRejected, killSignal, oracleUsed? }) requires `bet`, `defaultRejected` (which standard textbook default this domain's constraints forced us to reject — catches post-hoc template decoration), and `killSignal` (what outside observation or break-cliff kills this bet).",
     };
   }
-  const claimChanged = Boolean(prev && obj.bet !== undefined && bet !== prev.bet);
-  const rawStatus = String(obj.status ?? (claimChanged ? "active" : prev?.status) ?? "active").trim().toLowerCase();
+  const specMutated = Boolean(
+    prev && (
+      (obj.bet !== undefined && bet !== prev.bet)
+      || (obj.killSignal !== undefined && killSignal !== prev.killSignal)
+      || (obj.defaultRejected !== undefined && defaultRejected !== prev.defaultRejected)
+    ),
+  );
+  const explicitStatusProvided = obj.status !== undefined;
+  const rawStatus = String(explicitStatusProvided ? obj.status : (specMutated ? "active" : prev?.status ?? "active")).trim().toLowerCase();
+  if (explicitStatusProvided && !["active", "validated", "killed"].includes(rawStatus)) {
+    return {
+      ok: false,
+      error: `Invalid intent.bet status '${String(obj.status)}' (expected 'active' | 'validated' | 'killed')`,
+    };
+  }
   const status = (["active", "validated", "killed"].includes(rawStatus) ? rawStatus : "active") as IntentBetRecord["status"];
   const oracleUsed = typeof obj.oracleUsed === "string" && obj.oracleUsed.trim()
     ? obj.oracleUsed.trim()
-    : (claimChanged ? undefined : prev?.oracleUsed);
-  const unprovedCoupling = typeof obj.unprovedCoupling === "string" && obj.unprovedCoupling.trim()
-    ? obj.unprovedCoupling.trim()
-    : prev?.unprovedCoupling;
+    : (specMutated ? undefined : prev?.oracleUsed);
+  const unprovedCoupling = obj.unprovedCoupling !== undefined
+    ? (typeof obj.unprovedCoupling === "string" && obj.unprovedCoupling.trim() ? obj.unprovedCoupling.trim() : undefined)
+    : (specMutated ? undefined : prev?.unprovedCoupling);
   if (status === "validated" && !oracleUsed) {
     return {
       ok: false,
@@ -888,8 +904,8 @@ export async function executeIntentPoke(
     ...(lastInvOut ? [`RIVAL PEER A'S LAST ARGUMENT TO ATTACK ON WEAKEST CAUSAL MECHANICS:\n${lastInvOut}`, ""] : []),
     `LEAD CO-FOUNDER SQUEEZE:\n${challenge}${evidenceBlock}`,
   ].join("\n");
-  room.inventorHistory.push({ role: "user", text: invCollisionPrompt });
-  room.skepticHistory.push({ role: "user", text: skepCollisionPrompt });
+  const nextInvHistory = [...room.inventorHistory, { role: "user" as const, text: invCollisionPrompt }];
+  const nextSkepHistory = [...room.skepticHistory, { role: "user" as const, text: skepCollisionPrompt }];
 
   const pokeReasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "medium";
   const pokeTimeoutMs = pokeReasoning === "high" ? 90_000 : 48_000;
@@ -902,16 +918,16 @@ export async function executeIntentPoke(
   const pokeSkepInfo = resolveCouncilModel(ctx, pokePeerRef);
   const runPokeSkep = async (): Promise<string> => {
     try {
-      return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, room.skepticHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning, pokeTimeoutMs, pokeSkepInfo.model);
+      return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, nextSkepHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning, pokeTimeoutMs, pokeSkepInfo.model);
     } catch (err) {
       if (pokePeerRef && pokeSkepInfo.model !== ctx?.model && ctx?.model) {
-        return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, room.skepticHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning, pokeTimeoutMs, ctx.model);
+        return await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, nextSkepHistory, signal, mockResponder, "skeptic", nextRound, pokeReasoning, pokeTimeoutMs, ctx.model);
       }
       throw err;
     }
   };
   const [invPoke, skepPoke] = await Promise.allSettled([
-    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, room.inventorHistory, signal, mockResponder, "inventor", nextRound, pokeReasoning, pokeTimeoutMs),
+    runSingleStream(ctx, INVENTOR_SYSTEM_PROMPT, nextInvHistory, signal, mockResponder, "inventor", nextRound, pokeReasoning, pokeTimeoutMs),
     runPokeSkep(),
   ]);
 
@@ -920,9 +936,9 @@ export async function executeIntentPoke(
   }
   const invReply = invPoke.status === "fulfilled" ? invPoke.value : "(Peer A timed out under provider load; evaluate Peer B independently)";
   const skepReply = skepPoke.status === "fulfilled" ? skepPoke.value : "(Peer B timed out under provider load; evaluate Peer A independently)";
-  room.inventorHistory.push({ role: "assistant", text: invReply });
-  room.skepticHistory.push({ role: "assistant", text: skepReply });
   room.rounds = nextRound;
+  room.inventorHistory = [...nextInvHistory, { role: "assistant", text: invReply }];
+  room.skepticHistory = [...nextSkepHistory, { role: "assistant", text: skepReply }];
   rooms[room.id] = room;
   store.set(COUNCIL_STORE_KEY, rooms);
 
@@ -980,8 +996,8 @@ export async function executeCouncilTalk(
     "1-ON-1 SOCRATIC CHALLENGE ON CAUSAL WHY (defend or revise the exact mechanism and name the discriminating observation — zero flattery, zero domesticated caveats):",
     `${message}${evidenceBlock}`,
   ].join("\n");
-  const history = seat === "skeptic" ? room.skepticHistory : room.inventorHistory;
-  history.push({ role: "user", text: promptText });
+  const baseHistory = seat === "skeptic" ? room.skepticHistory : room.inventorHistory;
+  const candidateHistory = [...baseHistory, { role: "user" as const, text: promptText }];
   const reasoning: "low" | "medium" | "high" = obj.depth === "deep" ? "high" : "medium";
   const timeoutMs = reasoning === "high" ? 90_000 : 48_000;
   const peerRef = typeof obj.peerModel === "string" && obj.peerModel.trim()
@@ -990,19 +1006,26 @@ export async function executeCouncilTalk(
       ? "antigravity/claude-opus-5-5"
       : room.requestedPeerModel;
   if (peerRef) room.requestedPeerModel = peerRef;
-  const targetModel = seat === "skeptic" ? resolveCouncilModel(ctx, peerRef).model : ctx?.model;
-  const turnNum = Math.ceil(history.length / 2);
+  const skepResolved = seat === "skeptic" ? resolveCouncilModel(ctx, peerRef) : undefined;
+  const targetModel = seat === "skeptic" ? skepResolved?.model : ctx?.model;
+  const turnNum = Math.ceil(candidateHistory.length / 2);
   let reply: string;
+  let degradedSameFamily = Boolean(skepResolved?.degradedSameFamily);
+  let degradedReason = skepResolved?.degradedReason;
   try {
-    reply = await runSingleStream(ctx, seat === "skeptic" ? SKEPTIC_SYSTEM_PROMPT : INVENTOR_SYSTEM_PROMPT, history, signal, mockResponder, seat, turnNum, reasoning, timeoutMs, targetModel);
+    reply = await runSingleStream(ctx, seat === "skeptic" ? SKEPTIC_SYSTEM_PROMPT : INVENTOR_SYSTEM_PROMPT, candidateHistory, signal, mockResponder, seat, turnNum, reasoning, timeoutMs, targetModel);
   } catch (err) {
     if (seat === "skeptic" && targetModel !== ctx?.model && ctx?.model) {
-      reply = await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, history, signal, mockResponder, seat, turnNum, reasoning, timeoutMs, ctx.model);
+      degradedSameFamily = true;
+      degradedReason = err instanceof Error ? err.message : String(err);
+      reply = await runSingleStream(ctx, SKEPTIC_SYSTEM_PROMPT, candidateHistory, signal, mockResponder, seat, turnNum, reasoning, timeoutMs, ctx.model);
     } else {
       throw err;
     }
   }
-  history.push({ role: "assistant", text: reply });
+  const updatedHistory = [...candidateHistory, { role: "assistant" as const, text: reply }];
+  if (seat === "skeptic") room.skepticHistory = updatedHistory;
+  else room.inventorHistory = updatedHistory;
   rooms[room.id] = room;
   store.set(COUNCIL_STORE_KEY, rooms);
   return {
@@ -1010,6 +1033,7 @@ export async function executeCouncilTalk(
     id: room.id,
     seat,
     seatTurns: turnNum,
+    ...(degradedSameFamily ? { degradedSameFamily: true, ...(degradedReason ? { degradedReason } : {}) } : {}),
     reply,
     text: `[council ${room.id} · 1-on-1 with ${seat} · exchange ${turnNum}]\n\n${reply}`,
   };
@@ -1059,289 +1083,19 @@ export async function executeCouncilReaudit(
   );
 }
 
-// ============================================================================
-// Zone-Specialist Roster + Uncommitted Working-Tree Delta + Rot Valve (`team.*`)
-// ============================================================================
-
-const SKIP_WALK_DIRS = new Set([".git", "node_modules", ".runtime", "dist", "target", ".next", "__pycache__", ".venv"]);
-
-export function captureWorkspaceDigestSnapshot(cwd?: string): Record<string, string> {
-  const root = cwd || process.cwd();
-  const snap: Record<string, string> = {};
-  try {
-    const statusOut = execFileSync("git", ["status", "--porcelain", "-uall"], {
-      cwd: root,
-      encoding: "utf8",
-      timeout: 2_500,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const lines = statusOut.split(/\r?\n/).filter(Boolean);
-    for (const line of lines.slice(0, 200)) {
-      const rawPath = line.slice(3).trim().replace(/^"(.*)"$/, "$1");
-      const arrowIdx = rawPath.indexOf(" -> ");
-      const relPath = arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4) : rawPath;
-      if (!relPath) continue;
-      const tag = computeFileTag8(resolve(root, relPath));
-      snap[relPath] = tag ?? "DELETED";
-    }
-    try {
-      const headDiff = execFileSync("git", ["diff", "--name-only", "HEAD~1..HEAD"], {
-        cwd: root,
-        encoding: "utf8",
-        timeout: 1_500,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      for (const relPath of headDiff.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 80)) {
-        if (!(relPath in snap)) {
-          const tag = computeFileTag8(resolve(root, relPath));
-          if (tag) snap[relPath] = tag;
-        }
-      }
-    } catch {}
-    return snap;
-  } catch {
-    // Non-git greenfield directory fallback: bounded walk up to 200 files
-    let count = 0;
-    const walk = (dir: string) => {
-      if (count >= 200) return;
-      let entries: any[] = [];
-      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-      for (const ent of entries) {
-        if (count >= 200) break;
-        if (SKIP_WALK_DIRS.has(ent.name)) continue;
-        const full = join(dir, ent.name);
-        if (ent.isDirectory()) walk(full);
-        else if (ent.isFile()) {
-          const tag = computeFileTag8(full);
-          if (tag) {
-            snap[relative(root, full).replace(/\\/g, "/")] = tag;
-            count += 1;
-          }
-        }
-      }
-    };
-    walk(root);
-    return snap;
-  }
-}
-
-export function diffWorkspaceSnapshots(
-  before: Record<string, string> | undefined,
-  after: Record<string, string>,
-): { changed: boolean; created: string[]; modified: Array<{ path: string; oldHash: string; newHash: string }>; deleted: string[]; text: string } {
-  const prev = before ?? {};
-  const created: string[] = [];
-  const modified: Array<{ path: string; oldHash: string; newHash: string }> = [];
-  const deleted: string[] = [];
-  const allKeys = new Set([...Object.keys(prev), ...Object.keys(after)]);
-  for (const k of [...allKeys].sort()) {
-    const a = prev[k];
-    const b = after[k];
-    if (b === "DELETED" || (a && a !== "DELETED" && !b)) {
-      if (a !== "DELETED") deleted.push(k);
-    } else if (!a && b) {
-      created.push(`${k}#${b}`);
-    } else if (a && b && a !== b) {
-      modified.push({ path: k, oldHash: a, newHash: b });
-    }
-  }
-  const changed = created.length > 0 || modified.length > 0 || deleted.length > 0;
-  if (!changed) {
-    return { changed: false, created, modified, deleted, text: "" };
-  }
-  const lines = ["[External Workspace Delta Since Your Last Turn — re-read modified ranges before editing stale hashes:]"];
-  if (modified.length > 0) lines.push(`- Modified: ${modified.slice(0, 16).map((m) => `${m.path} (#${m.oldHash} -> #${m.newHash})`).join(", ")}`);
-  if (created.length > 0) lines.push(`- Created/Dirty: ${created.slice(0, 16).join(", ")}`);
-  if (deleted.length > 0) lines.push(`- Deleted: ${deleted.slice(0, 12).join(", ")}`);
-  return { changed: true, created, modified, deleted, text: lines.join("\n") };
-}
-
-function getRosterMap(store: CouncilKvStore): Record<string, SpecialistRosterEntry> {
-  const raw = store.get(SPECIALIST_ROSTER_STORE_KEY);
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    return { ...(raw as Record<string, SpecialistRosterEntry>) };
-  }
-  return {};
-}
-
-export function recordSpecialistCompletion(
-  params: {
-    name: string;
-    zone?: string;
-    role?: string;
-    sessionFile?: string;
-    persistent?: boolean;
-    frameHandle?: string;
-    isError?: boolean;
-    cwd?: string;
-  },
-  store: CouncilKvStore,
-): SpecialistRosterEntry | undefined {
-  const cleanName = String(params.name ?? "").trim();
-  if (!cleanName || /\b(?:blind|goldfish|cold|breaker)\b/i.test(cleanName)) return undefined;
-  const roster = getRosterMap(store);
-  const zoneKey = String(params.zone ?? "").trim() || cleanName;
-  const prev = roster[zoneKey] ?? Object.values(roster).find((e) => e.name === cleanName);
-  const key = prev?.zone || zoneKey;
-  const entry: SpecialistRosterEntry = {
-    name: cleanName,
-    zone: key,
-    role: params.role ?? prev?.role ?? "specialist",
-    sessionFile: params.sessionFile ?? prev?.sessionFile,
-    persistent: params.persistent ?? prev?.persistent ?? false,
-    frameHandle: params.frameHandle ?? prev?.frameHandle,
-    snapshot: captureWorkspaceDigestSnapshot(params.cwd),
-    resumeCount: prev?.resumeCount ?? 0,
-    failStreak: params.isError ? (prev?.failStreak ?? 0) + 1 : (prev?.failStreak ?? 0),
-    inFlight: false,
-    updatedAt: Date.now(),
-  };
-  roster[key] = entry;
-  store.set(SPECIALIST_ROSTER_STORE_KEY, roster);
-  return entry;
-}
-
-export function buildResumeDeltaForSession(
-  lookup: { name?: string; sessionPath?: string; cwd?: string },
-  store: CouncilKvStore,
-): string {
-  const roster = getRosterMap(store);
-  const entry = Object.values(roster).find(
-    (e) => (lookup.sessionPath && e.sessionFile === lookup.sessionPath) || (lookup.name && (e.name === lookup.name || e.zone === lookup.name)),
-  );
-  if (!entry) return "";
-  const curSnap = captureWorkspaceDigestSnapshot(lookup.cwd);
-  const delta = diffWorkspaceSnapshots(entry.snapshot, curSnap);
-  entry.snapshot = curSnap;
-  entry.resumeCount += 1;
-  entry.updatedAt = Date.now();
-  roster[entry.zone] = entry;
-  store.set(SPECIALIST_ROSTER_STORE_KEY, roster);
-  return delta.text;
-}
-
-export function executeTeamRoster(_rawArgs: unknown, store: CouncilKvStore): Record<string, unknown> {
-  const roster = getRosterMap(store);
-  return { ok: true, specialists: Object.values(roster) };
-}
-
-export function executeTeamMarkFailure(rawArgs: unknown, store: CouncilKvStore): Record<string, unknown> {
-  const obj = typeof rawArgs === "string" ? { target: rawArgs } : (rawArgs && typeof rawArgs === "object" ? (rawArgs as Record<string, unknown>) : {});
-  const target = String(obj.zone ?? obj.name ?? obj.target ?? "").trim();
-  const roster = getRosterMap(store);
-  const entry = roster[target] ?? Object.values(roster).find((e) => e.name === target);
-  if (!entry) return { ok: false, error: `No specialist '${target}' in roster` };
-  entry.failStreak += 1;
-  entry.updatedAt = Date.now();
-  roster[entry.zone] = entry;
-  store.set(SPECIALIST_ROSTER_STORE_KEY, roster);
-  return { ok: true, specialist: entry, rotValveTripped: entry.failStreak >= 2 };
-}
-
-export function executeTeamEvict(rawArgs: unknown, store: CouncilKvStore): Record<string, unknown> {
-  const obj = typeof rawArgs === "string" ? { target: rawArgs } : (rawArgs && typeof rawArgs === "object" ? (rawArgs as Record<string, unknown>) : {});
-  const target = String(obj.zone ?? obj.name ?? obj.target ?? "").trim();
-  const roster = getRosterMap(store);
-  const entry = roster[target] ?? Object.values(roster).find((e) => e.name === target);
-  if (!entry) return { ok: false, error: `No specialist '${target}' in roster` };
-  delete roster[entry.zone];
-  store.set(SPECIALIST_ROSTER_STORE_KEY, roster);
-  return { ok: true, evicted: entry.zone };
-}
-
-export function executeTeamPrepareAssignment(rawArgs: unknown, ctx: any, store: CouncilKvStore): Record<string, unknown> {
-  const obj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
-  const zone = String(obj.zone ?? obj.name ?? "").trim();
-  const task = String(obj.task ?? obj.message ?? "").trim();
-  if (!zone || !task) {
-    return { ok: false, error: "team.assign({ zone, name?, task, attach?, pivot?, fresh? }) requires non-empty `zone` and `task`" };
-  }
-  const name = String(obj.name ?? `${zone}-specialist`).trim();
-  const roster = getRosterMap(store);
-  const existing = roster[zone] ?? Object.values(roster).find((e) => e.name === name);
-  const maxResumes = typeof obj.maxResumes === "number" ? obj.maxResumes : 3;
-  const pivot = obj.pivot === true;
-  const fresh = obj.fresh === true;
-
-  if (existing && (existing.sessionFile || existing.persistent) && !existing.inFlight) {
-    const rotReasons: string[] = [];
-    if (pivot) rotReasons.push("architectural pivot");
-    if (fresh) rotReasons.push("explicit fresh reset");
-    if (existing.failStreak >= 2) rotReasons.push(`failStreak=${existing.failStreak} (>=2 failed verifications)`);
-    if (existing.resumeCount >= maxResumes) rotReasons.push(`resumeCount=${existing.resumeCount} (>=${maxResumes} turn cap)`);
-
-    if (rotReasons.length > 0) {
-      const reason = rotReasons.join(", ");
-      delete roster[existing.zone];
-      roster[zone] = {
-        name,
-        zone,
-        role: existing.role,
-        snapshot: captureWorkspaceDigestSnapshot(ctx?.cwd),
-        resumeCount: 0,
-        failStreak: 0,
-        inFlight: true,
-        updatedAt: Date.now(),
-      };
-      store.set(SPECIALIST_ROSTER_STORE_KEY, roster);
-      const resetPrefix = `[Rot-Valve Clean Reset — Prior '${existing.name}' session evicted (${reason}). Inspect live workspace bytes directly without defending prior design assumptions.]`;
-      return {
-        ok: true,
-        mode: "spawn_fresh",
-        evicted: true,
-        evictedReason: reason,
-        name,
-        zone,
-        task: `${resetPrefix}\n\n${task}`,
-      };
-    }
-
-    const curSnap = captureWorkspaceDigestSnapshot(ctx?.cwd);
-    const delta = diffWorkspaceSnapshots(existing.snapshot, curSnap);
-    existing.snapshot = curSnap;
-    existing.resumeCount += 1;
-    existing.inFlight = true;
-    existing.updatedAt = Date.now();
-    roster[existing.zone] = existing;
-    store.set(SPECIALIST_ROSTER_STORE_KEY, roster);
-    const enrichedMessage = delta.text ? `${delta.text}\n\n${task}` : task;
-    return {
-      ok: true,
-      mode: existing.persistent ? "send_persistent" : "resume_session",
-      evicted: false,
-      name: existing.name,
-      zone: existing.zone,
-      sessionPath: existing.sessionFile,
-      resumeCount: existing.resumeCount,
-      deltaInjected: delta.changed,
-      message: enrichedMessage,
-    };
-  }
-
-  const spawnName = existing?.inFlight ? `${name}-parallel-${Date.now().toString(36).slice(-3)}` : name;
-  if (!existing) {
-    roster[zone] = {
-      name: spawnName,
-      zone,
-      role: String(obj.role ?? "specialist"),
-      snapshot: captureWorkspaceDigestSnapshot(ctx?.cwd),
-      resumeCount: 0,
-      failStreak: 0,
-      inFlight: true,
-      updatedAt: Date.now(),
-    };
-    store.set(SPECIALIST_ROSTER_STORE_KEY, roster);
-  }
-  return {
-    ok: true,
-    mode: "spawn_fresh",
-    evicted: false,
-    name: spawnName,
-    zone,
-    task,
-  };
-}
-
+export {
+  SPECIALIST_ROSTER_STORE_KEY,
+  buildResumeDeltaForSession,
+  captureWorkspaceDigestSnapshot,
+  computeFileTag8,
+  diffWorkspaceSnapshots,
+  executeTeamEvict,
+  executeTeamMarkFailure,
+  executeTeamPrepareAssignment,
+  executeTeamRoster,
+  recordSpecialistCompletion,
+  type SpecialistRosterEntry,
+};
 export function sanitizeSubagentBodyAgainstDelimiterSpoofing(raw: string): string {
   return raw
     .replace(/<\/subagent_report>/gi, "<\\/subagent_report>")
