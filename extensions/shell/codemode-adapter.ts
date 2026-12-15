@@ -4099,7 +4099,7 @@ const continuationInstructions = "Shell continuation: the foreground wait is 60 
 const BACKGROUND_DIRECTIVE = /^[ \t]*\/\/ @background[ \t]*(?:\r?\n|$)/;
 const OPTIONS_DIRECTIVE_LINE = /^([ \t]*\/\/ @options:[ \t]*)(\{[^\r\n]*\})([ \t]*)(\r?\n|$)/;
 const STRICT_PROLOGUE = /^([ \t]*(?:"use strict"|'use strict')[ \t]*)(;?)([ \t]*)/;
-const PI_MISLEADING_HEADER_RE = /Run JavaScript that calls other tools\. The input is raw JavaScript \(not JSON, no code fence\), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work\. No Node, file system, network, or timers\./;
+const PI_MISLEADING_HEADER_RE = /(?:Run JavaScript that calls other tools\. The input is raw JavaScript \(not JSON, no code fence\), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work\. No Node, file system, network, or timers\.|Run JavaScript in a sandbox: the input is the raw body of an async function \(not JSON, no code fence\)\.)/;
 
 /** Zero-newline prelude injecting polyfills, pack, all, fs, s1, survey, spill, lib, code/docs/verify/tx/web/sh, and compact grep while keeping QuickJS stack lines 1:1 with user cm-N cells. */
 export const CODEMODE_PRELUDE =
@@ -5786,7 +5786,18 @@ const JEITO_PRELUDE_GLOBALS = new Set([
   "pack", "shape", "trace", "patch", "sql", "html",
 ]);
 
-export function buildShadowedGlobalHint(errorText: string): string | undefined {
+function isUnawaitedAsyncVarError(executedCode: string, errorText: string): boolean {
+  if (!PROMISE_METHOD_ERR_RE.test(errorText)) return false;
+  const headline = errorText.split("\n", 1)[0] ?? "";
+  const recvMatch = /\bTypeError:\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s+is not a function\b/.exec(headline);
+  const rootIdent = recvMatch?.[1]?.split(".")[0];
+  if (!rootIdent) return false;
+  const asyncExprPattern = "(?:(?:spill|frames|tools|fs|s1|git|gh|graph|code|docs|verify|lib|web|delta)\\.[A-Za-z_$][\\w$]*|(?:read|grep|find|ls|refs|diff|sh|batch))\\s*\\(";
+  const escaped = rootIdent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:const|let|var)\\s+${escaped}\\s*=\\s*(?!await\\b)(?:${asyncExprPattern})`).test(executedCode);
+}
+
+export function buildShadowedGlobalHint(errorText: string, executedCode = ""): string | undefined {
   const headline = String(errorText ?? "").split("\n", 1)[0] ?? "";
   const m = /\bTypeError:\s+([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)?\s+is not a function\b/.exec(headline);
   const root = m?.[1];
@@ -5794,6 +5805,7 @@ export function buildShadowedGlobalHint(errorText: string): string | undefined {
     return "Hint: inside V8 codemode call await tools.<toolName>({ ...args }) as a method (e.g. await tools.pi_loaded_tools({})), or pass interpreter: 'node' where tools({ request, arguments }) is also callable.";
   }
   if (!root || !JEITO_PRELUDE_GLOBALS.has(root)) return undefined;
+  if (executedCode && isUnawaitedAsyncVarError(executedCode, headline)) return undefined;
   const alt = root === "all" ? "Promise.all([...])" : `tools.${root}(...)`;
   return `Hint: top-level binding '${root}' shadowed jeito's global '${root}' in the persistent V8 heap — rename the variable or call ${alt}.`;
 }
@@ -5802,7 +5814,7 @@ function shouldAppendUnawaitedPromiseHint(executedCode: string, errorText: strin
   if (errorText.includes("Hint: receiver is an unawaited Promise")) return false;
   if (!PROMISE_METHOD_ERR_RE.test(errorText)) return false;
   const headline = errorText.split("\n", 1)[0] ?? "";
-  if (buildShadowedGlobalHint(headline)) return false;
+  if (buildShadowedGlobalHint(headline, executedCode)) return false;
   // Check ONLY the error headline (never internal stack frames like `at new Promise (<anonymous>)` in node:inspector)
   if (/\bPromise\b/.test(headline) || /\[object Promise\]/.test(headline)) return true;
   const asyncExprPattern = "(?:(?:spill|frames|tools|fs|s1|git|gh|graph|code|docs|verify|lib|web|delta)\\.[A-Za-z_$][\\w$]*|(?:read|grep|find|ls|refs|diff|sh|batch))\\s*\\(";
@@ -5915,7 +5927,7 @@ function enrichCodemodeFailure(
   });
   const errorText = adjustedContent.filter((block: any) => block?.type === "text").map((block: any) => block?.text ?? "").join("\n");
   const wantsNodeHint = Boolean(options.isQuickJs) && shouldAppendQuickJsNodeBuiltinGuidance(executedCode, errorText);
-  const shadowedGlobalHint = buildShadowedGlobalHint(errorText);
+  const shadowedGlobalHint = buildShadowedGlobalHint(errorText, executedCode);
   const wantsPromiseHint = shouldAppendUnawaitedPromiseHint(executedCode, errorText);
   const rawLiteralHint = buildRawLiteralEarlyCloseHint(executedCode, errorText);
   const wantsPlaywrightHint = shouldAppendPlaywrightTimeoutHint(executedCode, errorText);

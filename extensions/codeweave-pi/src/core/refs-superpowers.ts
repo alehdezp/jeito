@@ -162,13 +162,13 @@ function discoverBoundaryDocsForDir(dirAbs: string, projectRoot: string, cwd: st
   return found.slice(0, 4);
 }
 
-async function ensureGraphWarmForQuery(root: string, signal?: AbortSignal): Promise<boolean> {
+async function ensureGraphWarmForQuery(root: string, signal?: AbortSignal, syncTimeoutMs = 8_000): Promise<boolean> {
   if (!isSafeGraphSyncRoot(root)) return false;
   try {
     const st = await graphSyncWithPiNav({ root, statusOnly: true, timeoutMs: 800, signal });
     const indexedFiles = st && "files" in st && typeof st.files === "number" ? st.files : 0;
     if (st && "ready" in st && st.ready && indexedFiles > 0) return true;
-    const synced = await graphSyncWithPiNav({ root, timeoutMs: 8_000, signal });
+    const synced = await graphSyncWithPiNav({ root, timeoutMs: syncTimeoutMs, signal });
     return Boolean(synced && "ok" in synced && synced.ok);
   } catch {
     return false;
@@ -1329,6 +1329,7 @@ export async function buildConceptClusterReport(params: {
   sessionId?: string;
   branchEntries?: readonly any[];
   signal?: AbortSignal;
+  warmTimeoutMs?: number;
 }): Promise<ConceptClusterResult> {
   const started = performance.now();
   const canonCwd = (() => { try { return canonicalExistingPath(params.cwd); } catch { return resolve(params.cwd); } })();
@@ -1355,7 +1356,7 @@ export async function buildConceptClusterReport(params: {
   }).catch(() => undefined);
 
   if (!native || native.ready === false) {
-    const warmed = await ensureGraphWarmForQuery(canonRoot, params.signal);
+    const warmed = await ensureGraphWarmForQuery(canonRoot, params.signal, params.warmTimeoutMs ?? 8_000);
     if (warmed) {
       native = await graphQueryWithPiNav<Record<string, any>>({
         root: canonRoot,

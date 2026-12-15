@@ -4159,6 +4159,8 @@ class _IntentNs:
         else:
             payload = {"challenge": str(id_or_challenge or ""), **kwargs}
         return _rpc("bridge", "intent.poke", payload)
+    def collide(self, id_or_challenge=None, challenge=None, **kwargs):
+        return self.poke(id_or_challenge, challenge, **kwargs)
     def spine(self):
         return _rpc("bridge", "intent.spine", {})
     def current(self):

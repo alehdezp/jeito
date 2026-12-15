@@ -2050,9 +2050,8 @@ export function registerRefsTool(
         const spineMatchedTermCount = spine.ok
           ? conceptQueryTerms.filter(t => spineTextCorpus.includes(t)).length
           : 0;
-        const needsConceptFallback = !spine.ok
-          || (looksLikeConceptQuestion && !spineHasExactPhrase && !spine.rareAnchorMatched && spineMatchedTermCount < 2);
-        const conceptRes = needsConceptFallback
+        const wantsConcept = !spine.ok || (looksLikeConceptQuestion && !spineHasExactPhrase);
+        const conceptRes = wantsConcept
           ? await buildConceptClusterReport({
               query: clueQ,
               cwd,
@@ -2060,6 +2059,7 @@ export function registerRefsTool(
               sessionId,
               branchEntries,
               signal,
+              warmTimeoutMs: spine.ok ? 2_500 : 8_000,
             }).catch(() => undefined)
           : undefined;
         const spineMeetsConceptBar = spine.ok
@@ -2074,7 +2074,7 @@ export function registerRefsTool(
           conceptRes
           && conceptRes.ready
           && (
-            (conceptRes.ok && (!spine.ok || (looksLikeConceptQuestion && !spineHasExactPhrase && !spine.rareAnchorMatched && spineMatchedTermCount < 2)))
+            (conceptRes.ok && (!spine.ok || (looksLikeConceptQuestion && !spineHasExactPhrase)))
             || (!spineMeetsConceptBar && conceptRes.lowConfidence)
           ),
         );

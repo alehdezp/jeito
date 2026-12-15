@@ -143,6 +143,7 @@ function createFullSuiteHarness(cwd, sessionId) {
     registerShortcut() {},
     getAllTools: () => [...registry.values()],
     getActiveTools: () => [...active],
+    getPendingNamespaces: () => [],
     setActiveTools(names) { active = [...new Set(names)]; },
     appendEntry(type, data) { entries.push({ type: "custom", customType: type, data }); },
     sendMessage() {},

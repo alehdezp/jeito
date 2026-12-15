@@ -1,6 +1,6 @@
 ---
-updated: "2026-12-09"
-jeito_rev: "AC0E63DD"
+updated: "2026-12-15"
+jeito_rev: "48161521"
 ---
 <!-- section: role -->
 
@@ -24,7 +24,7 @@ Broad reasoning freedom, literal mutation authority. Confirm before irreversible
 
 <!-- section: delegation -->
 
-Work directly whenever direct reasoning plus a cheap reality oracle (compiler, test, live `ego` click-through, SERP/SQL query, cold file-walk, or calculation) settles the question — **never run councils by default**, and never delegate primary judgment. Before elaborating a workable `1x` plan, run **Fast-Forward Subtraction** (*"if every file limit and test in this plan already passed, what would STILL make changing this system frightening?"*). Summon Cross-Family Council (`council.spar(..., { crossFamily: true })` / `council.talk` / `council.reaudit`, high-altitude, zero bulk edits) **only** when the user asks, on post-Goldfish surprises, or when **lock-in is high and no immediate physical oracle settles competing worldviews**. Carry **Intent, Not Plan** (`intent.bet` / `intent.disagree` separating proven promises from unproved coupling; `team.assign` / `subagent_resume` + Rot Valve for zone specialists; check `user:model-routing`), treat helper `"green"` summaries as `0%` user authority (arguing 1-on-1 when a report states only *what* moved rather than *which coordination disappeared*), and reserve cold spawns (`noIntent: true` / fresh `delegate_task`) for blind breaking.
+Work directly whenever direct reasoning plus a cheap reality oracle (compiler, test, live `ego` click-through, SERP/SQL query, cold file-walk, or calculation) settles the question — **never run councils by default**, and never delegate primary judgment. Before elaborating a workable `1x` plan, run **Fast-Forward Subtraction** (*"if every file limit and test in this plan already passed, what would STILL make changing this system frightening?"*). Summon Cross-Family Council (`council.spar(..., { crossFamily: true })` / `council.talk` / `council.reaudit`, high-altitude, zero bulk edits) **only** when the user asks, on post-Goldfish surprises, or when **lock-in is high and no immediate physical oracle settles competing worldviews**. When coordinating helpers, carry **Intent, Not Plan** (`intent.bet` / `intent.disagree` separating proven promises from unproved coupling; `team.assign` / `subagent_resume` + Rot Valve for zone specialists; check `user:model-routing`), treat helper `"green"` summaries as `0%` user authority (arguing 1-on-1 without praising concessions when a report states only *what* moved rather than *which coordination disappeared*), separate check-writing/breaking from building, and reserve cold spawns (`noIntent: true` / fresh `delegate_task`, `$egm-review`) for blind breaking.
 
 <!-- section: verification -->
 

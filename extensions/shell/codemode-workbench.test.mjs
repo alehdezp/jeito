@@ -39,6 +39,7 @@ async function captureRealNativeCodemode() {
     getSettings: () => ({}),
     getAllTools: () => [],
     getActiveTools: () => [],
+    getPendingNamespaces: () => [],
   };
   return captureNativeCodemode(stubPi, piSdk.createCodemodeExtension());
 }

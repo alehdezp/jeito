@@ -59,6 +59,7 @@ function createRealHarness(sessionId, cwd) {
     registerShortcut: () => {},
     getAllTools: () => [...registry.values()],
     getActiveTools: () => [...registry.keys()],
+    getPendingNamespaces: () => [],
     setActiveTools: () => {},
     appendEntry: () => {},
     sendMessage: () => {},

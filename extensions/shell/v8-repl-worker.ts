@@ -4568,6 +4568,7 @@ export class V8ReplEngine {
     };
     globals.tools = new Proxy(toolsCallableTarget as any, {
       get: (t, prop) => {
+        if (prop === "toJSON") return () => ({});
         const reserved = resolveReservedProxyProp(t, prop, "jeito.tools");
         if (reserved.handled) return reserved.value;
         if (typeof prop !== "string") return undefined;

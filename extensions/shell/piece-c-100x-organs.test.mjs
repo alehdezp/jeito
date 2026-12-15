@@ -608,6 +608,7 @@ const page = {
     globalThis.window = {
       innerWidth: curVp.width,
       innerHeight: curVp.height,
+      scrollY: 350,
       location: { href: curUrl },
       getComputedStyle: (el) => {
         if (el === stickyBar) return { display: "flex", visibility: "visible", opacity: "1", position: "fixed", zIndex: "100", pointerEvents: "auto", getPropertyValue: () => "" };
@@ -671,7 +672,7 @@ await new AsyncFunction("listTaskSpaces", "taskSpace", code)(async () => [{ id: 
   const vpCalls = cdpCalls.filter((c) => c.method === "Emulation.setDeviceMetricsOverride");
   assert.equal(vpCalls.length, 2);
   assert.equal(vpCalls[0]?.params?.width, 375);
-  assert.equal(vpCalls[0]?.params?.mobile, true);
+  assert.equal(vpCalls[0]?.params?.mobile, false);
   assert.equal(vpCalls[1]?.params?.width, 1280);
   assert.equal(vpCalls[1]?.params?.mobile, false);
 

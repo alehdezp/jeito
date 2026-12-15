@@ -1104,7 +1104,7 @@ export async function buildClueSpineTrace(request: {
   outLines.push("", rendered.text);
 
   // Mention secondary clue matches concisely if any other prod file matched strongly
-  const otherMatches = rankedFiles.slice(1, 4).filter(f => f.score >= primary.score * 0.55);
+  const otherMatches = rankedFiles.slice(1, 4).filter(f => f.score >= primary.score * 0.22);
   if (otherMatches.length > 0) {
     outLines.push(
       "",

@@ -40,6 +40,7 @@ async function loadRealQuickJsNative(mockTools) {
     registerMessageRenderer() {},
     getAllTools: () => mockTools,
     getActiveTools: () => mockTools.map((t) => t.name),
+    getPendingNamespaces: () => [],
   };
   return captureNativeCodemode(stubPi, piSdk.createCodemodeExtension());
 }

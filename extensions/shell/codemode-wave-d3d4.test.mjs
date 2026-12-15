@@ -300,7 +300,7 @@ test("Wave D4 #3 (ego.xray): freezes animations, extracts React __reactFiber$ _d
   writeFileSync(
     fakeEgoBin,
     `#!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync } from "node:fs";
 const code = readFileSync(0, "utf8");
 const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
 
@@ -341,7 +341,7 @@ const page = {
   label: "p1",
   viewportSize: () => ({ width: curWidth, height: 844 }),
   setViewportSize: async ({ width }) => { curWidth = width; },
-  screenshot: async (opts) => (opts && opts.path ? opts.path : ${JSON.stringify(validPng)}),
+  screenshot: async (opts) => { if (opts && opts.path) { if (!existsSync(opts.path)) copyFileSync(${JSON.stringify(validPng)}, opts.path); return opts.path; } return ${JSON.stringify(validPng)}; },
   evaluate: async (fn, arg) => {
     const prevDoc = globalThis.document;
     const prevWin = globalThis.window;

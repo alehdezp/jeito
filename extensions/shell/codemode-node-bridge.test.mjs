@@ -68,6 +68,7 @@ async function loadRealQuickJsNative() {
     registerMessageRenderer() {},
     getAllTools: () => [],
     getActiveTools: () => [],
+    getPendingNamespaces: () => [],
   };
   return captureNativeCodemode(stubPi, piSdk.createCodemodeExtension());
 }

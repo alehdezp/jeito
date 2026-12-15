@@ -431,7 +431,7 @@ test("P0-B: capability-safe __jeito_rt in --tools codemode,read subagent across 
       return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true, path: p?.path } };
     },
   };
-  const stubPi = { on() {}, appendEntry() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools: () => [readTool], getActiveTools: () => ["read"] };
+  const stubPi = { on() {}, appendEntry() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools: () => [readTool], getActiveTools: () => ["read"], getPendingNamespaces: () => [] };
   const native = typeof piSdk.createCodemodeExtension === "function"
     ? captureNativeCodemode(stubPi, piSdk.createCodemodeExtension())
     : makeNativeStub();

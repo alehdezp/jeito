@@ -644,7 +644,7 @@ test("Stage 8F / V5: QuickJS defaults to 64,000 internal / 10,500 (42KB) Evidenc
   const globalPiIndex = join(dirname(dirname(process.execPath)), "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "index.js");
   const piSdk = existsSync(globalPiIndex) ? await import(pathToFileURL(globalPiIndex).href) : await import("@earendil-works/pi-coding-agent");
   if (typeof piSdk.createCodemodeExtension === "function") {
-    const stubPi = { on() {}, appendEntry() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools: () => [], getActiveTools: () => [] };
+    const stubPi = { on() {}, appendEntry() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools: () => [], getActiveTools: () => [], getPendingNamespaces: () => [] };
     const realNative = captureNativeCodemode(stubPi, piSdk.createCodemodeExtension());
     const cells = new Map();
     const session = cellSession(cells);
@@ -841,7 +841,7 @@ test("V5 Lane 1: raw literals execute 1:1 in real QuickJS, node (transpiled + TS
   const globalPiIndex = join(dirname(dirname(process.execPath)), "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "index.js");
   const piSdk = existsSync(globalPiIndex) ? await import(pathToFileURL(globalPiIndex).href) : await import("@earendil-works/pi-coding-agent");
   if (typeof piSdk.createCodemodeExtension === "function") {
-    const stubPi = { on() {}, appendEntry() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools: () => [], getActiveTools: () => [] };
+    const stubPi = { on() {}, appendEntry() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools: () => [], getActiveTools: () => [], getPendingNamespaces: () => [] };
     const realNative = captureNativeCodemode(stubPi, piSdk.createCodemodeExtension());
     const qCells = new Map();
     const qAdapter = createCodemodeAdapter(realNative, cellSession(qCells));
@@ -1356,8 +1356,7 @@ test("V5 Iteration 8B: __jeito_emit forwards images via image(), promotes ReadRe
       },
     },
   ];
-
-  const stubPi = { on() {}, appendEntry() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools: () => mockTools, getActiveTools: () => mockTools.map(t => t.name) };
+  const stubPi = { on() {}, appendEntry() {}, registerTool() {}, registerMessageRenderer() {}, getAllTools: () => mockTools, getActiveTools: () => mockTools.map(t => t.name), getPendingNamespaces: () => [] };
   const realNative = captureNativeCodemode(stubPi, piSdk.createCodemodeExtension());
   const qCells = new Map();
   const qAdapter = createCodemodeAdapter(realNative, cellSession(qCells));
